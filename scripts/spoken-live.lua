@@ -2,8 +2,10 @@
 -- by default, how many S would add, whether quoted dialogue is rewritten, and whether an error is
 -- fixed in view, hidden behind S, or missed. The cases file is a JSON array of
 -- { id, kind = "casual"|"errors", text, quotes?, errors? }, where `quotes` and `errors` are UTF-8
--- byte ranges { from, to } of the text. Casual cases are sent `--runs` times (default 3), error
--- cases once, in the numbered form ai-polish uses for Japanese, streamed as the plugin does.
+-- byte ranges { from, to } of the text. tests/fixtures/written-style.json holds 8 casual texts and
+-- 16 texts with 30 errors, taken by id from Kotobae's graded corpus (tools/jev-eval/corpus).
+-- Casual cases are sent `--runs` times (default 3), error cases once, in the numbered form
+-- ai-polish uses for Japanese, streamed as the plugin does.
 --
 --   nvim -l scripts/spoken-live.lua <cases.json> <report.json> [--runs 3] [--max-usd 0.5] [--dry-run]
 --
