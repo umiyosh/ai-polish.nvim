@@ -100,7 +100,8 @@ local function normalize(item)
   if #after == 0 then
     return nil
   end
-  local category = vim.tbl_contains(prompt.categories, item.category) and item.category or "style"
+  local known = vim.tbl_contains(prompt.categories, item.category) or item.category == prompt.SPOKEN
+  local category = known and item.category or "style"
   return {
     from = type(item.from) == "number" and item.from or nil,
     to = type(item.to) == "number" and item.to or nil,

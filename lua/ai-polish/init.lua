@@ -251,20 +251,40 @@ local function arrive(bufnr, req, i, sugs)
   if #items == 0 then
     return
   end
-  req.received = req.received + #items
-  req.on_received()
   local s = req.session
-  if not s then
+  if s then
+    s:add(items)
+  else
     s = session.create(bufnr, items, evaluation_target(bufnr, req))
     s.streaming, req.session = true, s
-    return open_review(bufnr, req, s)
   end
-  s:add(items)
-  if s.waiting then
+  -- Rewrites into written style held back are not suggestions shown: they neither count as
+  -- received nor open the review (issue #16).
+  local shown = #vim.tbl_filter(function(it)
+    return not s:hidden(it)
+  end, items)
+  req.received = req.received + shown
+  req.on_received()
+  if shown > 0 and (not req.offered or s.waiting) then
+    req.offered = true
     open_review(bufnr, req, s)
   else
     popup.update(s)
   end
+end
+
+---How many rewrites into written style the review holds back, for the closing message.
+local function held_note(req)
+  local n = req.session and #req.session.held or 0
+  if n == 0 then
+    return ""
+  end
+  local note = (" · %d written-style rewrite(s) held"):format(n)
+  local key = config.options.keymaps.written
+  if not key then
+    return note
+  end
+  return note .. (req.opened and (" (%s shows them)"):format(key) or (" (:AiPolish review, then %s)"):format(key))
 end
 
 local function finish(bufnr, req, errors)
@@ -296,10 +316,12 @@ local function finish(bufnr, req, errors)
   local dropped = req.dropped
   if received == 0 then
     return notify(
-      "no issues found" .. (dropped > 0 and (" (%d unlocatable suggestion(s) ignored)"):format(dropped) or "")
+      "no issues found"
+        .. (dropped > 0 and (" (%d unlocatable suggestion(s) ignored)"):format(dropped) or "")
+        .. held_note(req)
     )
   end
-  local msg = ("%d suggestion(s)"):format(received)
+  local msg = ("%d suggestion(s)"):format(received) .. held_note(req)
   if dropped > 0 then
     msg = msg .. (" (%d unlocatable ignored)"):format(dropped)
   end
@@ -408,7 +430,7 @@ function M.proofread(opts)
     received = 0,
     dropped = 0,
   }
-  req.marks = tentative.ask(bufnr, content, r[1], r[2])
+  req.marks = tentative.ask(bufnr, content, r[1], r[2], true)
   req.spinner = progress.start(bufnr)
   local job = { done = 0, total = #chunks }
   local function label()
@@ -556,7 +578,10 @@ function M.status(bufnr)
     return job.total > 1 and ("AI Polish %d/%d"):format(job.done, job.total) or "AI Polish…"
   end
   local s = session.get(bufnr)
-  return s and ("AI Polish: %d"):format(#s.items) or ""
+  if not s then
+    return ""
+  end
+  return ("AI Polish: %d"):format(#s.items) .. (#s.held > 0 and (" (+%d)"):format(#s.held) or "")
 end
 
 set_highlights()

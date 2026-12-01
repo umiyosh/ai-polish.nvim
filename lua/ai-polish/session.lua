@@ -18,7 +18,9 @@ local sessions = {}
 
 ---@class AiPolishSession
 ---@field bufnr integer
----@field items table[]
+---@field items table[] suggestions under review, in position order
+---@field held table[] rewrites into written style held back while written style is off, in position order
+---@field written boolean whether the review shows written style (S); off for every new review
 ---@field index integer
 ---@field past table[] accepted steps, newest last
 ---@field future table[] undone steps, newest last
@@ -30,12 +32,13 @@ local function hl_for(item, current)
   return current and "AiPolishCurrent" or (SEVERITY_HL[item.severity] or "AiPolishSuggestion")
 end
 
-local function mark_opts(item, current, range)
+-- A held rewrite keeps its extmark, so it moves with edits, but shows no underline.
+local function mark_opts(item, current, range, hidden)
   return {
     id = range and item.mark or nil,
     end_row = range and range[3] or item.end_row,
     end_col = range and range[4] or item.end_col,
-    hl_group = hl_for(item, current),
+    hl_group = not hidden and hl_for(item, current) or nil,
     right_gravity = false,
     end_right_gravity = true,
     invalidate = true,
@@ -48,7 +51,8 @@ end
 ---@return AiPolishSession
 function M.create(bufnr, items, evaluation)
   M.clear(bufnr)
-  local self = setmetatable({ bufnr = bufnr, items = {}, index = 1, past = {}, future = {} }, Session)
+  local self =
+    setmetatable({ bufnr = bufnr, items = {}, held = {}, written = false, index = 1, past = {}, future = {} }, Session)
   if evaluation then
     self.evaluation = { whole = evaluation.whole }
     if not evaluation.whole then
@@ -62,10 +66,7 @@ function M.create(bufnr, items, evaluation)
     end
   end
   for _, it in ipairs(items) do
-    local ok, id = pcall(vim.api.nvim_buf_set_extmark, bufnr, M.ns, it.row, it.col, mark_opts(it, false))
-    if ok then
-      self.items[#self.items + 1] = vim.tbl_extend("force", it, { mark = id })
-    end
+    self:place(it)
   end
   sessions[bufnr] = self
   self:render()
@@ -76,6 +77,54 @@ local function earlier(a, b)
   return a[1] < b[1] or (a[1] == b[1] and a[2] < b[2])
 end
 
+local function is_rewrite(item)
+  return item.category == "spoken"
+end
+
+local function index_of(list, item)
+  for i, it in ipairs(list) do
+    if it == item then
+      return i
+    end
+  end
+end
+
+function Session:hidden(item)
+  return is_rewrite(item) and not self.written
+end
+
+---Where an item is now: its extmark, or where it was placed when its text is gone.
+function Session:pos(item)
+  local row, col = self:range(item)
+  if row then
+    return { row, col }
+  end
+  return { item.row, item.col }
+end
+
+---Put an item in `list` by position.
+function Session:insert(list, item)
+  local at = self:pos(item)
+  for i, other in ipairs(list) do
+    if earlier(at, self:pos(other)) then
+      return table.insert(list, i, item)
+    end
+  end
+  list[#list + 1] = item
+end
+
+---Anchor a new suggestion and put it in the review, or with the held rewrites.
+---@return boolean placed false when its position is no longer in the buffer
+function Session:place(it)
+  local hidden = self:hidden(it)
+  local ok, id =
+    pcall(vim.api.nvim_buf_set_extmark, self.bufnr, M.ns, it.row, it.col, mark_opts(it, false, nil, hidden))
+  if ok then
+    self:insert(hidden and self.held or self.items, vim.tbl_extend("force", it, { mark = id }))
+  end
+  return ok
+end
+
 ---Add suggestions that arrived while Gemini is still writing. Each goes in by position, and the
 ---current suggestion stays current (Kotobae's insertArrivals keeps the active one by id).
 ---@param items table[] each with row, col, end_row, end_col
@@ -84,28 +133,9 @@ function Session:add(items)
   local current = self.items[self.index]
   local added = 0
   for _, it in ipairs(items) do
-    local ok, id = pcall(vim.api.nvim_buf_set_extmark, self.bufnr, M.ns, it.row, it.col, mark_opts(it, false))
-    if ok then
-      local at = #self.items + 1
-      for i, other in ipairs(self.items) do
-        local row, col = self:range(other)
-        if row and earlier({ it.row, it.col }, { row, col }) then
-          at = i
-          break
-        end
-      end
-      table.insert(self.items, at, vim.tbl_extend("force", it, { mark = id }))
-      added = added + 1
-    end
+    added = added + (self:place(it) and 1 or 0)
   end
-  for i, it in ipairs(self.items) do
-    if it == current then
-      self.index = i
-    end
-  end
-  if not current then
-    self.index = 1
-  end
+  self.index = current and index_of(self.items, current) or 1
   -- Handling every suggestion so far ended the session; one arriving later brings it back.
   sessions[self.bufnr] = self
   self:render()
@@ -115,7 +145,7 @@ end
 ---@return AiPolishSession|nil
 function M.get(bufnr)
   local s = sessions[bufnr]
-  if s and vim.api.nvim_buf_is_valid(bufnr) and #s.items > 0 then
+  if s and vim.api.nvim_buf_is_valid(bufnr) and not s:empty() then
     return s
   end
 end
@@ -141,19 +171,59 @@ function Session:current()
   return self.items[self.index]
 end
 
+---Nothing left to review, shown or held.
+function Session:empty()
+  return #self.items == 0 and #self.held == 0
+end
+
 function Session:render()
-  for i, it in ipairs(self.items) do
-    local row, col, end_row, end_col = self:range(it)
-    if row then
-      vim.api.nvim_buf_set_extmark(
-        self.bufnr,
-        M.ns,
-        row,
-        col,
-        mark_opts(it, i == self.index, { row, col, end_row, end_col })
-      )
+  for _, list in ipairs({ self.items, self.held }) do
+    for i, it in ipairs(list) do
+      local row, col, end_row, end_col = self:range(it)
+      if row then
+        local current = list == self.items and i == self.index
+        local opts = mark_opts(it, current, { row, col, end_row, end_col }, list == self.held)
+        vim.api.nvim_buf_set_extmark(self.bufnr, M.ns, row, col, opts)
+      end
     end
   end
+end
+
+---Show the held rewrites into written style in the review, or hold them back again (S). The
+---current suggestion stays current; when it is a rewrite being hidden, the next one is.
+---@return boolean written
+function Session:toggle_written()
+  local current = self:current()
+  self.written = not self.written
+  if self.written then
+    for _, it in ipairs(self.held) do
+      self:insert(self.items, it)
+    end
+    self.held = {}
+  else
+    local shown = {}
+    for _, it in ipairs(self.items) do
+      if is_rewrite(it) then
+        self:insert(self.held, it)
+      else
+        shown[#shown + 1] = it
+      end
+    end
+    self.items = shown
+  end
+  self.index = current and index_of(self.items, current)
+  if not self.index then
+    self.index = math.max(#self.items, 1)
+    local at = current and self:pos(current)
+    for i, it in ipairs(self.items) do
+      if at and not earlier(self:pos(it), at) then
+        self.index = i
+        break
+      end
+    end
+  end
+  self:render()
+  return self.written
 end
 
 function Session:remove(i)
@@ -162,7 +232,7 @@ function Session:remove(i)
   if self.index > #self.items then
     self.index = math.max(#self.items, 1)
   end
-  if #self.items == 0 then
+  if self:empty() then
     sessions[self.bufnr] = nil
   end
   self:render()
@@ -281,8 +351,13 @@ function Session:undo()
   step.restored = item
   table.remove(self.past)
   self.future[#self.future + 1] = step
-  self.index = math.min(step.index, #self.items + 1)
-  table.insert(self.items, self.index, item)
+  if self:hidden(item) then
+    -- Written style was turned off since the rewrite was accepted: it is held again.
+    self:insert(self.held, item)
+  else
+    self.index = math.min(step.index, #self.items + 1)
+    table.insert(self.items, self.index, item)
+  end
   sessions[self.bufnr] = self
   self:render()
   self:evaluate()
@@ -303,12 +378,12 @@ function Session:redo()
   self.changedtick = self:tick()
   table.remove(self.future)
   self.past[#self.past + 1] = step
-  for i, it in ipairs(self.items) do
-    if it == step.restored then
-      self.index = i
-      self:remove(i)
-      break
-    end
+  local i = index_of(self.items, step.restored)
+  if i then
+    self.index = i
+    self:remove(i)
+  else
+    self:drop(self.held, index_of(self.held, step.restored))
   end
   self:evaluate()
   return true
@@ -320,7 +395,29 @@ function Session:reject()
   end
 end
 
----Apply the first candidate of every remaining suggestion as a single undo step.
+---Remove the item at `i` of a list other than the review (the held rewrites).
+function Session:drop(list, i)
+  if i then
+    pcall(vim.api.nvim_buf_del_extmark, self.bufnr, M.ns, table.remove(list, i).mark)
+  end
+  if self:empty() then
+    sessions[self.bufnr] = nil
+  end
+end
+
+---End the review of every shown suggestion; held rewrites stay for S.
+function Session:close_shown()
+  if #self.held == 0 then
+    M.clear(self.bufnr)
+  else
+    for _, it in ipairs(self.items) do
+      pcall(vim.api.nvim_buf_del_extmark, self.bufnr, M.ns, it.mark)
+    end
+  end
+  self.items, self.index = {}, 1
+end
+
+---Apply the first candidate of every shown suggestion as a single undo step.
 ---@return integer applied, integer skipped
 function Session:accept_all()
   local applied, skipped = 0, 0
@@ -341,35 +438,39 @@ function Session:accept_all()
   if applied > 0 then
     self:evaluate()
   end
-  M.clear(self.bufnr)
-  self.items = {}
+  self:close_shown()
   return applied, skipped
 end
 
 function Session:reject_all()
-  M.clear(self.bufnr)
-  self.items = {}
+  self:close_shown()
 end
 
 ---Drop suggestions whose anchored text no longer matches (edited or deleted by hand).
 ---@return integer removed
 function Session:prune()
   local removed = 0
-  for i = #self.items, 1, -1 do
-    local it = self.items[i]
+  local function stale(it)
     local row, col, end_row, end_col = self:range(it)
-    local text = row and table.concat(vim.api.nvim_buf_get_text(self.bufnr, row, col, end_row, end_col, {}), "\n")
-    if text ~= it.before then
-      pcall(vim.api.nvim_buf_del_extmark, self.bufnr, M.ns, it.mark)
-      table.remove(self.items, i)
+    return not row
+      or table.concat(vim.api.nvim_buf_get_text(self.bufnr, row, col, end_row, end_col, {}), "\n") ~= it.before
+  end
+  for i = #self.items, 1, -1 do
+    if stale(self.items[i]) then
+      pcall(vim.api.nvim_buf_del_extmark, self.bufnr, M.ns, table.remove(self.items, i).mark)
       if i < self.index then
         self.index = self.index - 1
       end
       removed = removed + 1
     end
   end
+  for i = #self.held, 1, -1 do
+    if stale(self.held[i]) then
+      self:drop(self.held, i)
+    end
+  end
   self.index = math.min(math.max(self.index, 1), math.max(#self.items, 1))
-  if #self.items == 0 then
+  if self:empty() then
     sessions[self.bufnr] = nil
   end
   self:render()

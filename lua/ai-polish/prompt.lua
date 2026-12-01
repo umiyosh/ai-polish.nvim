@@ -1,6 +1,9 @@
 local M = {}
 
 M.categories = { "typo", "grammar", "style", "punctuation", "clarity", "consistency" }
+-- A rewrite into written style, held back until the user asks for it with S (issue #16, Kotobae
+-- #77). Only Japanese requests may answer with it.
+M.SPOKEN = "spoken"
 
 -- Severity follows the category instead of Gemini's choice, as in Kotobae (umiyosh/kotobae#76):
 -- errors, including a repeated or missing mark, are warnings; everything else is a suggestion.
@@ -45,17 +48,21 @@ local NUMBERED = [[
 -- - names: newer names read as typos (Gemini 3.8 → 1.5), and misheard English names (タオリ) left as is
 -- - fragments: 「…したすすん。」 guessed as 「したら、」 in 3 of 10 runs (Kotobae #76)
 -- - politeness: plain endings rewritten to polite in 4 of 12, stacking politeness (#82)
+-- - register: casual texts got 3-4 rewrites per check and quoted dialogue was rewritten; asked as
+--   their own category, rewrites stay available behind S and dialogue is left alone (#77). Without
+--   "at any length" fillers were removed in a short text but left in an 800-character one (#63).
 -- - errors apart: 「よよよよ」 hidden inside a rewrite in 2 of 3 (#77)
 -- - brevity: Gemini's latency follows its output length
 local JAPANESE = [[
 
 日本語の文章についての規則:
 - 次のものは、必ず直す提案を出してください: 誤字・誤変換・助詞の誤り、文法の崩れ（語や文末の形が重なったもの、言いかけて言い直した形を含む）、言いよどみやつなぎの言葉（えっと・あの・うーん など）、音声入力の聞き違い、常体と敬体の混在。
+- 話し言葉・くだけた言い回し・です・ます調・普通体などの書き手の文体は、誤りではありません。ただし、書き言葉に整えるための書き換え（例: 〜んですけど→〜ですが、めっちゃ→とても、並んでて→並んでいて、泣いちゃった→泣いてしまった）も、文章の長さにかかわらず該当するすべての箇所について提案し、述語を省いた文末に述語を補う書き換え（例: 最高。→最高だった。）、感嘆符を句点にする書き換え、より改まった言い方への言い換え（例: 大丈夫です→問題ありません）も同じです。その category は必ず "spoken" にしてください。誤字・誤変換・助詞の誤り、言いよどみやつなぎの言葉の削除、聞き違いの修正、常体と敬体の混在の修正は spoken にせず、それぞれに合う category にしてください。かぎかっこの中の会話文は、誤りがなければ書き換えないでください。
 - 固有名詞、製品名、モデル名、バージョン番号、日付の正誤を、あなたの学習時点の知識で判断しないでください。知らない名前や新しい番号でも、書かれたとおり正しいものとして扱います。これらを直したり補ったりしてよいのは、同じ本文の中に根拠がある場合（同じ名前の綴りや番号が本文内で食い違っている、別の箇所に書かれた正式な名前を補う）だけです。ただし、音声入力の聞き違いやカタカナ書きで、英語の製品名・技術名が別の語や音写になっているもの（例: タオリ→Tauri、ジャバスクリプト→JavaScript）は、前後の文脈から指すものが明らかなら英字の正式な表記に直してください。
 - 前後の文脈から意味の取れない音声入力の断片（例: 文末の「すすん」）は、別の語を推測して補わず、削除を提案してください。削除や修正の後も、文は述語で正しく終わるようにしてください（「〜ので。」のように接続の形で終わらせない）。
 - 文末の文体（常体＝だ・である調、敬体＝です・ます調）は、本文でそろっていればそのまま保ってください。常体は書き言葉として正しく、話し言葉ではありません。そろっている文体を別の文体に変える提案はしないでください。常体と敬体が混ざっているときだけ、本文に多い方へそろえる提案をしてください。話し言葉を書き言葉に直すときも、文末は本文に多い方の文体にしてください。
 - 文末の述語を書き換えるときは、述語全体（例: 「なかったと思う。」）を1提案にしてください。同じ文に複数の提案を出すときは、すべて採用しても文が自然になるようにし、同じ働きの語（丁寧語、理由を表す接続の語など）を重ねないでください。
-- 誤り（余分な文字や同じ文字の繰り返しを含む）がある箇所は、言い換えにまとめず、誤りだけを直す提案を別に出してください（例: 「泣いちゃったよよよよ。」では「よよよよ」→「よ」を typo として出し、言い換えるなら別の提案にする）。
+- 誤り（余分な文字や同じ文字の繰り返しを含む）がある箇所は、書き言葉への書き換えにまとめず、誤りだけを直す提案を別に出してください（例: 「泣いちゃったよよよよ。」は「よよよよ」→「よ」を typo として、「泣いちゃった」→「泣いてしまった」を spoken として、別々に出す）。
 - `message` は修正の理由だけを1文で短く書いてください。出力する JSON には改行や字下げの空白を入れず、1行で書いてください。]]
 
 ---@param opts { filetype?: string, language: string, instructions?: string, numbered?: boolean, japanese?: boolean }
@@ -121,11 +128,13 @@ M.schema = {
   required = { "suggestions" },
 }
 
--- Numbered requests name places by bunsetsu numbers instead of quoting context.
+-- Numbered requests name places by bunsetsu numbers instead of quoting context. Only Japanese is
+-- numbered, so only it may answer with rewrites into written style.
 M.numbered_schema = vim.deepcopy(M.schema)
 do
   local item = M.numbered_schema.properties.suggestions.items
   item.properties.context_before, item.properties.context_after = nil, nil
+  item.properties.category = { type = "string", enum = vim.list_extend(vim.deepcopy(M.categories), { M.SPOKEN }) }
   item.properties.from = { type = "integer", description = "Number of the first phrase containing the fix." }
   item.properties.to = { type = "integer", description = "Number of the last phrase containing the fix." }
   item.properties.before.description = "Minimal exact substring to replace, inside phrases from..to, without markers."

@@ -130,25 +130,33 @@ function M.picks(split, answers, threshold, measure)
   return picked
 end
 
----@param opts { in_flight: integer, max_requests: integer, threshold: number, retry_ms?: integer }
----@param on_marks fun(marks: { from: integer, to: integer }[]) each answered request's marks
----@param on_done fun(total: integer)
+---@param opts { in_flight: integer, max_requests: integer, threshold: number, retry_ms?: integer, measures?: ai_polish.Measure[] }
+---@param on_marks fun(marks: { from: integer, to: integer }[], measure: ai_polish.Measure) each answered request's marks
+---@param on_done fun(totals: table<ai_polish.Measure, integer>) marks per measure
 ---@return { cancel: fun() }
 function M.ask(text, api_key, opts, on_marks, on_done)
   local split = units.split(text)
-  local bodies = M.bodies(text, split)
-  -- Requests beyond the budget are not sent: a long text is marked only from its start.
-  for i = #bodies, opts.max_requests + 1, -1 do
-    bodies[i] = nil
+  local measures = opts.measures or { "errors" }
+  local of, totals = {}, {}
+  for _, measure in ipairs(measures) do
+    of[measure], totals[measure] = M.bodies(text, split, measure), 0
   end
-  local handles, next_i, finished, total, stopped = {}, 1, 0, 0, false
+  -- Requests beyond each measure's budget are not sent: a long text is marked only from its start.
+  -- The measures take turns, so both reach the start of the text first.
+  local bodies = {}
+  for i = 1, opts.max_requests do
+    for _, measure in ipairs(measures) do
+      bodies[#bodies + 1] = of[measure][i] and { body = of[measure][i], measure = measure } or nil
+    end
+  end
+  local handles, next_i, finished, stopped = {}, 1, 0, false
   local pump
 
   local function send(i, retried)
     handles[i] = http.post({
       url = M.endpoint,
       headers = { Authorization = "Bearer " .. api_key, ["Content-Type"] = "application/json" },
-      body = vim.json.encode(bodies[i]),
+      body = vim.json.encode(bodies[i].body),
       timeout_ms = TIMEOUT_MS,
     }, function(res)
       if stopped then
@@ -165,15 +173,16 @@ function M.ask(text, api_key, opts, on_marks, on_done)
       finished = finished + 1
       local ok, data = pcall(vim.json.decode, res.status == 200 and res.body or "")
       if ok and type(data) == "table" and type(data.answers) == "table" then
-        local found = M.picks(split, data.answers, opts.threshold)
+        local measure = bodies[i].measure
+        local found = M.picks(split, data.answers, opts.threshold, measure)
         if #found > 0 then
-          total = total + #found
-          on_marks(found)
+          totals[measure] = totals[measure] + #found
+          on_marks(found, measure)
         end
       end
       if finished == #bodies then
         stopped = true
-        on_done(total)
+        on_done(totals)
       else
         pump()
       end
@@ -188,7 +197,7 @@ function M.ask(text, api_key, opts, on_marks, on_done)
   end
 
   if #bodies == 0 then
-    on_done(0)
+    on_done(totals)
   else
     pump()
   end
