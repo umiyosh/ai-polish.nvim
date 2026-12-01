@@ -1,5 +1,28 @@
 *ai-polish.txt*  Optional text evaluation and Gemini proofreading
 
+REVIEW POPUP                                        *ai-polish-review*
+
+:AiPolish proofreads the buffer, :'<,'>AiPolish the selection. The popup opens
+on the first suggestion and takes focus. Its keys, set in setup({ keymaps }):
+
+  a / <CR>   accept the candidate under the cursor      1 2 3  accept candidate N
+  x          reject                                     ] / [  next / previous
+  A          accept every shown suggestion              X      reject them all
+  u          undo the last accept                       <C-r>  redo it
+  S          show or hide the rewrites into written style       *ai-polish-S*
+  q / <Esc>  close; :AiPolish review reopens the popup
+
+Set a key to false to disable it, e.g. keymaps = { written = false }.
+
+Japanese text keeps the writer's register. Spoken or casual wording is not an
+error, and rewrites into written style (並んでて -> 並んでいて) are held back.
+The popup header says how many: 書き言葉にするなら +N件 (written style +N in
+English). S shows them in the current review, with Jev's written-style
+underlines in place of its error underlines, and S again hides them. Each new
+check starts with them hidden. Quoted dialogue in 「」 is not rewritten; fixes
+of errors, fillers and mixed endings are never held back. When a check finds
+nothing but rewrites, the notice says so; :AiPolish review then S shows them.
+
 JEV EVALUATION                                      *ai-polish-evaluation*
 
 Jev is optional. Set $TYPESAFE_API_KEY locally or evaluation.api_key in setup().
