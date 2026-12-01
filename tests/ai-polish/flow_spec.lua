@@ -195,6 +195,67 @@ describe("proofreading flow", function()
     assert.matches("no issues found", last_message())
   end)
 
+  -- Issue #16: the writer's register stands by default; rewrites into written style wait for S.
+  describe("rewrites into written style", function()
+    local function rewrite(req, near, before, after)
+      local s = nsug(req, near, before, after)
+      s.category = "spoken"
+      return s
+    end
+
+    it("holds them back, counts them, and shows them with S", function()
+      local b = open_buffer({ "今日わ天気がめっちゃ良いです。" })
+      reply = function(req)
+        return gemini_reply({
+          nsug(req, "今日わ", "わ", "は"),
+          rewrite(req, "めっちゃ", "めっちゃ", "とても"),
+        })
+      end
+      vim.cmd("AiPolish")
+      wait_idle()
+      assert.equals("AI Polish: 1 (+1)", polish.status(b))
+      assert.truthy(last_message():find("1 suggestion(s) · 1 written-style rewrite(s) held (S shows them)", 1, true))
+      popup._actions.written()
+      assert.equals("AI Polish: 2", polish.status(b))
+      popup._actions.accept()
+      popup._actions.accept()
+      assert.same({ "今日は天気がとても良いです。" }, lines(b))
+    end)
+
+    it("says no issues were found but names what written style would add", function()
+      local b = open_buffer({ "今日はめっちゃ良い天気です。" })
+      reply = function(req)
+        return gemini_reply({ rewrite(req, "めっちゃ", "めっちゃ", "とても") })
+      end
+      vim.cmd("AiPolish")
+      wait_idle()
+      assert.is_false(popup.is_open())
+      assert.truthy(last_message():find("no issues found · 1 written-style rewrite(s) held", 1, true))
+      vim.cmd("AiPolish review")
+      assert.is_true(popup.is_open())
+      popup._actions.written()
+      popup._actions.accept()
+      assert.same({ "今日はとても良い天気です。" }, lines(b))
+    end)
+
+    it("starts every new check with written style off", function()
+      local b = open_buffer({ "今日わめっちゃ良い天気です。" })
+      reply = function(req)
+        return gemini_reply({
+          nsug(req, "今日わ", "わ", "は"),
+          rewrite(req, "めっちゃ", "めっちゃ", "とても"),
+        })
+      end
+      vim.cmd("AiPolish")
+      wait_idle()
+      popup._actions.written()
+      popup.close()
+      vim.cmd("AiPolish")
+      wait_idle()
+      assert.equals("AI Polish: 1 (+1)", polish.status(b))
+    end)
+  end)
+
   it("surfaces API errors", function()
     open_buffer({ "text" })
     reply = function()
@@ -331,7 +392,7 @@ describe("proofreading flow", function()
     it("asks Jev alongside Gemini and underlines its marks until Gemini's fixes arrive", function()
       local b = open_buffer({ "今日わ良い天気です。" })
       vim.cmd("AiPolish")
-      assert.equals(2, #pending)
+      assert.equals(3, #pending)
       answer_jev()
       assert.is_true(marked(b) > 0)
       answer(false, function(p)
@@ -340,6 +401,35 @@ describe("proofreading flow", function()
       wait_idle()
       assert.equals(0, marked(b))
       assert.equals("AI Polish: 1", polish.status(b))
+    end)
+
+    -- Issue #16: the written-style marks take the place of the error marks while written style
+    -- is on.
+    it("asks for written-style marks too and underlines them instead while written style is on", function()
+      local b = open_buffer({ "今日わめっちゃ良い天気です。" })
+      vim.cmd("AiPolish")
+      answer(true, function(p)
+        local answers = {}
+        for k in pairs(vim.json.decode(p.req.body).questions) do
+          answers[k] = { type = "noul", noul = k:match("^b") and 0.9 or 0 }
+        end
+        return { status = 200, body = vim.json.encode({ answers = answers }) }
+      end)
+      assert.equals(0, marked(b))
+      -- Gemini's first fix, at the start of the text, while it is still writing.
+      local g = vim.iter(pending):find(function(p)
+        return not p.jev
+      end)
+      local text = '{"suggestions":[' .. vim.json.encode(nsug(g.req, "今日わ", "わ", "は"))
+      local candidate = { content = { parts = { { text = text } } } }
+      g.on_data("data: " .. vim.json.encode({ candidates = { candidate } }) .. "\n\n")
+      assert.is_true(popup.is_open())
+      assert.equals(0, marked(b))
+      popup._actions.written()
+      assert.is_true(marked(b) > 0)
+      popup._actions.written()
+      assert.equals(0, marked(b))
+      vim.cmd("AiPolish cancel")
     end)
 
     it("clears the marks when the check is cancelled", function()

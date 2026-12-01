@@ -230,4 +230,130 @@ describe("session", function()
     assert.equals(s, session.get(b))
     assert.equals("adn", s:current().before)
   end)
+
+  -- Rewrites into written style (category "spoken") stay out of the review until the user asks
+  -- for written style with S (issue #16, Kotobae #77).
+  describe("written style", function()
+    local function rewrite(before, after, row, col)
+      local it = item(before, after, row, col)
+      it.category, it.severity = "spoken", "suggestion"
+      return it
+    end
+
+    local function befores(list)
+      return vim.tbl_map(function(it)
+        return it.before
+      end, list)
+    end
+
+    -- The text under each highlighted suggestion, as the user sees it in the buffer.
+    local function underlined(b)
+      local out = {}
+      for _, m in ipairs(vim.api.nvim_buf_get_extmarks(b, session.ns, 0, -1, { details = true })) do
+        if m[4].hl_group then
+          out[#out + 1] = table.concat(vim.api.nvim_buf_get_text(b, m[2], m[3], m[4].end_row, m[4].end_col, {}), "\n")
+        end
+      end
+      return out
+    end
+
+    it("holds rewrites back and shows them, in place, only while written style is on", function()
+      local b = buf_with({ "teh cat めっちゃ adn" })
+      local s = session.create(
+        b,
+        { item("teh", "the", 0, 0), rewrite("めっちゃ", "とても", 0, 8), item("adn", "and", 0, 21) }
+      )
+      assert.same({ "teh", "adn" }, befores(s.items))
+      assert.same({ "めっちゃ" }, befores(s.held))
+      assert.same({ "teh", "adn" }, underlined(b))
+      assert.is_false(s.written)
+
+      s:move(1)
+      assert.is_true(s:toggle_written())
+      assert.same({ "teh", "めっちゃ", "adn" }, befores(s.items))
+      assert.same({}, s.held)
+      assert.same({ "teh", "めっちゃ", "adn" }, underlined(b))
+      assert.equals("adn", s:current().before)
+
+      s:move(-1)
+      assert.equals("めっちゃ", s:current().before)
+      assert.is_false(s:toggle_written())
+      assert.same({ "teh", "adn" }, befores(s.items))
+      assert.same({ "めっちゃ" }, befores(s.held))
+      -- The hidden rewrite was current; the next suggestion after it is.
+      assert.equals("adn", s:current().before)
+    end)
+
+    it("shows rewrites that arrive while written style is on and holds those that arrive while it is off", function()
+      local b = buf_with({ "teh めっちゃ adn すごく" })
+      local s = session.create(b, { item("teh", "the", 0, 0) })
+      s:add({ rewrite("めっちゃ", "とても", 0, 4) })
+      assert.same({ "teh" }, befores(s.items))
+      s:toggle_written()
+      s:add({ rewrite("すごく", "非常に", 0, 21), item("adn", "and", 0, 17) })
+      assert.same({ "teh", "めっちゃ", "adn", "すごく" }, befores(s.items))
+    end)
+
+    it("stays open while only held rewrites are left, and applies them once shown", function()
+      local b = buf_with({ "teh めっちゃ" })
+      local s = session.create(b, { item("teh", "the", 0, 0), rewrite("めっちゃ", "とても", 0, 4) })
+      s:accept()
+      assert.equals(s, session.get(b))
+      assert.is_nil(s:current())
+      s:toggle_written()
+      assert.is_true(s:accept())
+      assert.same({ "the とても" }, lines(b))
+      assert.is_nil(session.get(b))
+    end)
+
+    it("starts a review that holds nothing but rewrites", function()
+      local b = buf_with({ "めっちゃ" })
+      local s = session.create(b, { rewrite("めっちゃ", "とても", 0, 0) })
+      assert.equals(s, session.get(b))
+      assert.same({}, s.items)
+      assert.same({}, underlined(b))
+    end)
+
+    it("accepts and rejects all of what is shown and keeps the held rewrites", function()
+      local b = buf_with({ "teh めっちゃ adn" })
+      local s = session.create(
+        b,
+        { item("teh", "the", 0, 0), rewrite("めっちゃ", "とても", 0, 4), item("adn", "and", 0, 17) }
+      )
+      assert.equals(2, (s:accept_all()))
+      assert.same({ "the めっちゃ and" }, lines(b))
+      assert.same({ "めっちゃ" }, befores(s.held))
+      assert.equals(s, session.get(b))
+      s:reject_all()
+      assert.same({ "めっちゃ" }, befores(s.held))
+      s:toggle_written()
+      s:reject_all()
+      assert.is_nil(session.get(b))
+    end)
+
+    it("holds an undone rewrite again when written style was turned off since", function()
+      local b = buf_with({ "めっちゃ teh" })
+      local s = session.create(b, { rewrite("めっちゃ", "とても", 0, 0), item("teh", "the", 0, 13) })
+      s:toggle_written()
+      s:move(-1)
+      s:accept()
+      assert.same({ "とても teh" }, lines(b))
+      s:toggle_written()
+      assert.is_true((s:undo()))
+      assert.same({ "めっちゃ teh" }, lines(b))
+      assert.same({ "teh" }, befores(s.items))
+      assert.same({ "めっちゃ" }, befores(s.held))
+      assert.is_true(s:redo())
+      assert.same({ "とても teh" }, lines(b))
+      assert.same({}, s.held)
+    end)
+
+    it("drops a held rewrite whose text was edited", function()
+      local b = buf_with({ "teh めっちゃ" })
+      local s = session.create(b, { item("teh", "the", 0, 0), rewrite("めっちゃ", "とても", 0, 4) })
+      vim.api.nvim_buf_set_text(b, 0, 4, 0, 7, { "" })
+      s:prune()
+      assert.same({}, s.held)
+    end)
+  end)
 end)

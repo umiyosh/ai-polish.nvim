@@ -280,6 +280,26 @@ describe("Japanese prompt rules", function()
     end
   end)
 
+  -- Issue #16 (Kotobae #77): the writer's register stands; rewrites into written style come back
+  -- as their own category, for any length, and quoted dialogue is left alone.
+  it("asks for rewrites into written style as the spoken category, for Japanese only", function()
+    local s = system({ language = "ja" })
+    for _, rule in ipairs({
+      "書き手の文体は、誤りではありません",
+      '"spoken"',
+      "文章の長さにかかわらず",
+      "かぎかっこの中の会話文",
+    }) do
+      assert.truthy(s:find(rule, 1, true), rule)
+    end
+    local function enum(schema)
+      return schema.properties.suggestions.items.properties.category.enum
+    end
+    assert.truthy(vim.tbl_contains(enum(prompt.numbered_schema), "spoken"))
+    assert.falsy(vim.tbl_contains(enum(prompt.schema), "spoken"))
+    assert.falsy(system({ language = "en" }):find("spoken", 1, true))
+  end)
+
   it("leaves the prompt for other languages unchanged", function()
     for _, language in ipairs({ "en", "zh-Hans", "zh-Hant" }) do
       local s = system({ language = language })
@@ -314,6 +334,16 @@ describe("severity from category", function()
       assert.equals("suggestion", parsed(c, "critical"), c)
     end
     assert.equals("suggestion", parsed("bogus"))
+  end)
+
+  it("keeps a rewrite into written style as spoken, a suggestion", function()
+    local s = gemini.parse_response(response({
+      suggestions = {
+        { before = "a", after = { "b" }, context_before = "", context_after = "", message = "m", category = "spoken" },
+      },
+    }))[1]
+    assert.equals("spoken", s.category)
+    assert.equals("suggestion", s.severity)
   end)
 
   it("no longer asks Gemini for a severity", function()
