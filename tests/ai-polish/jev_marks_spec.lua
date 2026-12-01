@@ -105,7 +105,7 @@ describe("jev_marks", function()
       marks.ask(text, "key", { in_flight = 2, max_requests = 20, threshold = 0.55 }, function(m)
         found[#found + 1] = m
       end, function(n)
-        total = n
+        total = n.errors
       end)
       assert.equals(2, #posted)
       assert.equals("Bearer key", posted[1].req.headers.Authorization)
@@ -133,7 +133,7 @@ describe("jev_marks", function()
         { in_flight = 2, max_requests = 20, threshold = 0.55, retry_ms = 0 },
         function() end,
         function(n)
-          total = n
+          total = n.errors
         end
       )
       posted[1].cb({ status = 500, body = "" })
@@ -143,6 +143,36 @@ describe("jev_marks", function()
       end)
       answer(3, { e0041 = 0.9 })
       assert.equals(1, total)
+    end)
+
+    -- Issue #16: the written-style marks shown with S come from the second measure.
+    it("asks the written measure alongside, in text order and within its own budget", function()
+      local text = string.rep("あい。", 120)
+      local opts = { in_flight = 16, max_requests = 2, threshold = 0.55, measures = { "errors", "written" } }
+      local found, totals = {}, nil
+      marks.ask(text, "key", opts, function(m, measure)
+        found[#found + 1] = { measure, m }
+      end, function(t)
+        totals = t
+      end)
+      assert.same(
+        { "e0001", "b0001", "e0041", "b0041" },
+        vim.tbl_map(function(p)
+          local keys = vim.tbl_keys(p.body.questions)
+          table.sort(keys)
+          return keys[1]
+        end, posted)
+      )
+      answer(2, { b0002 = 0.9 })
+      answer(1, { e0003 = 0.9 })
+      answer(3, {})
+      answer(4, { b0041 = 0.9, b0042 = 0.9 })
+      assert.same({
+        { "written", { { from = 9, to = 18 } } },
+        { "errors", { { from = 18, to = 27 } } },
+        { "written", { { from = 360, to = 369 }, { from = 369, to = 378 } } },
+      }, found)
+      assert.same({ errors = 1, written = 3 }, totals)
     end)
 
     it("cancels requests in flight and reports nothing afterwards", function()

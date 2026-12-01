@@ -11,8 +11,14 @@ local LANGUAGE = {
   ["zh-Hant"] = "Traditional Chinese",
 }
 
--- Category / severity labels. English uses the schema values as-is.
+-- Category / severity labels, and the note on written style in the popup header (issue #16).
+-- English uses the schema values as-is.
 local LABELS = {
+  en = {
+    spoken = "written style",
+    written_held = "written style +%d",
+    written_on = "written style on",
+  },
   ja = {
     typo = "誤字",
     grammar = "文法",
@@ -20,6 +26,9 @@ local LABELS = {
     punctuation = "句読点",
     clarity = "明瞭さ",
     consistency = "表記ゆれ",
+    spoken = "書き言葉",
+    written_held = "書き言葉にするなら +%d件",
+    written_on = "書き言葉で表示中",
     critical = "重大",
     warning = "警告",
     suggestion = "提案",
@@ -32,6 +41,9 @@ local LABELS = {
     punctuation = "標點",
     clarity = "清晰度",
     consistency = "一致性",
+    spoken = "書面語",
+    written_held = "改為書面語 +%d 則",
+    written_on = "書面語顯示中",
     critical = "嚴重",
     warning = "警告",
     suggestion = "建議",
@@ -44,6 +56,9 @@ local LABELS = {
     punctuation = "标点",
     clarity = "清晰度",
     consistency = "一致性",
+    spoken = "书面语",
+    written_held = "改为书面语 +%d 条",
+    written_on = "书面语显示中",
     critical = "严重",
     warning = "警告",
     suggestion = "建议",

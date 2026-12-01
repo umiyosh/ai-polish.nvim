@@ -75,6 +75,89 @@ describe("popup", function()
     assert.matches("u undo  <C%-r> redo", lines[#lines])
   end)
 
+  describe("written style", function()
+    local function rewrite(before, row, col)
+      local it = item(before, row, col)
+      it.after, it.category, it.severity = { "とても" }, "spoken", "suggestion"
+      return it
+    end
+
+    local function popup_lines()
+      return vim.api.nvim_buf_get_lines(popup.context().buf, 0, -1, false)
+    end
+
+    it("says in the header how many rewrites written style would add, in the UI language", function()
+      for loc, note in pairs({
+        ja = "書き言葉にするなら +1件",
+        en = "written style +1",
+        zh = "改为书面语 +1 条",
+        ["zh-Hant"] = "改為書面語 +1 則",
+      }) do
+        config.setup({ locale = loc })
+        local _, buf = setup_window({ "teh めっちゃ" }, 80)
+        local lines = popup.render_lines(session.create(buf, { item("teh", 0, 0), rewrite("めっちゃ", 0, 4) }), 80)
+        assert.truthy(lines[1]:find(note, 1, true), loc .. ": " .. lines[1])
+      end
+    end)
+
+    it("says nothing of written style when Gemini wrote no rewrite", function()
+      config.setup({ locale = "ja" })
+      local _, buf = setup_window({ "teh" }, 80)
+      local lines = popup.render_lines(session.create(buf, { item("teh", 0, 0) }), 80)
+      assert.falsy(lines[1]:find("書き言葉", 1, true))
+      assert.falsy(lines[#lines]:find("S ", 1, true))
+    end)
+
+    it("shows the held rewrites with S and hides them again with S", function()
+      config.setup({ locale = "ja" })
+      local win, buf = setup_window({ "teh めっちゃ" }, 80)
+      popup.open(session.create(buf, { item("teh", 0, 0), rewrite("めっちゃ", 0, 4) }), win)
+      assert.truthy(popup_lines()[1]:find("1/1", 1, true))
+      assert.truthy(popup_lines()[#popup_lines()]:find("S written", 1, true))
+      vim.cmd("normal S")
+      assert.truthy(popup_lines()[1]:find("書き言葉で表示中", 1, true))
+      assert.truthy(popup_lines()[1]:find("1/2", 1, true))
+      vim.cmd("normal ]")
+      assert.equals("めっちゃ", popup.context().session:current().before)
+      assert.truthy(popup_lines()[1]:find("^書き言葉 · 提案"), popup_lines()[1])
+      vim.cmd("normal S")
+      assert.truthy(popup_lines()[1]:find("書き言葉にするなら +1件", 1, true))
+      assert.equals("teh", popup.context().session:current().before)
+    end)
+
+    it("stays open on what written style would add once the shown suggestions are handled", function()
+      config.setup({ locale = "ja" })
+      local win, buf = setup_window({ "teh めっちゃ" }, 80)
+      popup.open(session.create(buf, { item("teh", 0, 0), rewrite("めっちゃ", 0, 4) }), win)
+      vim.cmd("normal a")
+      assert.is_true(popup.is_open())
+      assert.truthy(popup_lines()[1]:find("書き言葉にするなら +1件", 1, true))
+      vim.cmd("normal S")
+      vim.cmd("normal a")
+      assert.same({ "X とても" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.is_false(popup.is_open())
+    end)
+
+    it("opens on a review that holds nothing but rewrites", function()
+      config.setup({ locale = "ja" })
+      local win, buf = setup_window({ "めっちゃ" }, 80)
+      popup.open(session.create(buf, { rewrite("めっちゃ", 0, 0) }), win)
+      assert.is_true(popup.is_open())
+      assert.truthy(popup_lines()[1]:find("書き言葉にするなら +1件", 1, true))
+      vim.cmd("normal S")
+      assert.equals("めっちゃ", popup.context().session:current().before)
+    end)
+
+    it("uses the key set in keymaps.written", function()
+      config.setup({ locale = "ja", keymaps = { written = "W" } })
+      local win, buf = setup_window({ "teh めっちゃ" }, 80)
+      popup.open(session.create(buf, { item("teh", 0, 0), rewrite("めっちゃ", 0, 4) }), win)
+      assert.truthy(popup_lines()[#popup_lines()]:find("W written", 1, true))
+      vim.cmd("normal W")
+      assert.truthy(popup_lines()[1]:find("書き言葉で表示中", 1, true))
+    end)
+  end)
+
   it("opens below the last screen row of a wrapped line", function()
     local long = string.rep("word ", 40) -- 200 cols
     local win = setup_window({ long, "next" }, 50)

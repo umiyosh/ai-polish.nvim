@@ -13,7 +13,12 @@ local function oneline(s)
   return (s:gsub("\n", "↵"))
 end
 
-local function hint_line(keys)
+-- Keys that do something when no suggestion is shown, only rewrites held for written style.
+local SUMMARY = { written = true, close = true }
+
+---@param written boolean the review has rewrites to show or hide with S
+---@param summary boolean nothing is shown, only rewrites are held
+local function hint_line(keys, written, summary)
   local parts = {}
   local labels = {
     { "accept", "accept" },
@@ -23,17 +28,30 @@ local function hint_line(keys)
     { "accept_all", "all" },
     { "undo", "undo" },
     { "redo", "redo" },
+    { "written", "written" },
     { "close", "close" },
   }
   for _, l in ipairs(labels) do
-    if keys[l[1]] then
+    local useful = (l[1] ~= "written" or written) and (not summary or SUMMARY[l[1]])
+    if keys[l[1]] and useful then
       parts[#parts + 1] = keys[l[1]] .. " " .. l[2]
     end
   end
   return table.concat(parts, "  ")
 end
 
----Build popup lines and highlight spans. Exposed for tests.
+---What written style would add, or that it is on (issue #16); nil when Gemini wrote no rewrite.
+local function written_note(session)
+  if session.written then
+    return locale.label("written_on")
+  end
+  if #session.held > 0 then
+    return locale.label("written_held"):format(#session.held)
+  end
+end
+
+---Build popup lines and highlight spans. With no suggestion shown, only rewrites held for written
+---style, the popup says what S would add. Exposed for tests.
 ---@return string[] lines, table[] highlights { row, col, end_col, group }, table<integer, integer> candidate_rows
 function M.render_lines(session, width)
   local item = session:current()
@@ -45,11 +63,22 @@ function M.render_lines(session, width)
     end
   end
 
-  local head = ("%s · %s"):format(locale.label(item.category), locale.label(item.severity))
+  local note = written_note(session)
+  local head = item and ("%s · %s"):format(locale.label(item.category), locale.label(item.severity)) or note
   -- "…" while Gemini is still writing: more suggestions may come (Kotobae: 受信中).
-  local count = ("%d/%d%s"):format(session.index, #session.items, session.streaming and "…" or "")
-  local pad = math.max(2, width - vim.fn.strdisplaywidth(head) - #count)
+  local more = session.streaming and "…" or ""
+  local count = item and ("%d/%d%s"):format(session.index, #session.items, more) or more
+  if item and note then
+    count = note .. "  " .. count
+  end
+  local pad = math.max(2, width - vim.fn.strdisplaywidth(head) - vim.fn.strdisplaywidth(count))
   add(head .. string.rep(" ", pad) .. count, "AiPolishTitle")
+  local hint = hint_line(config.options.keymaps, note ~= nil, not item)
+  if not item then
+    add("")
+    add(hint, "AiPolishHint")
+    return lines, hls, rows
+  end
   if item.message ~= "" then
     for _, l in ipairs(vim.split(item.message, "\n", { plain = true })) do
       add(l)
@@ -62,7 +91,7 @@ function M.render_lines(session, width)
     rows[#lines] = i
   end
   add("")
-  add(hint_line(config.options.keymaps), "AiPolishHint")
+  add(hint, "AiPolishHint")
   return lines, hls, rows
 end
 
@@ -124,7 +153,7 @@ local function refresh(choice)
     return
   end
   local session, win = state.session, state.source_win
-  if #session.items == 0 then
+  if session:empty() then
     M.close()
     -- Every suggestion so far is handled but Gemini is still writing: the next one reopens the
     -- popup, as Kotobae shows the next arrival on its own.
@@ -168,20 +197,42 @@ function actions.prev()
   refresh()
 end
 
+-- After A or X the popup goes, unless rewrites are still held for written style.
+local function after_all(session, msg)
+  notify(msg)
+  if session:empty() then
+    M.close()
+    session.waiting = session.streaming
+  else
+    refresh()
+  end
+end
+
 function actions.accept_all()
   local session = state.session
-  M.close()
-  session.waiting = session.streaming
   local applied, skipped = session:accept_all()
-  notify(("applied %d suggestion(s)%s"):format(applied, skipped > 0 and (", skipped %d stale"):format(skipped) or ""))
+  after_all(
+    session,
+    ("applied %d suggestion(s)%s"):format(applied, skipped > 0 and (", skipped %d stale"):format(skipped) or "")
+  )
 end
 
 function actions.reject_all()
   local session = state.session
-  M.close()
-  session.waiting = session.streaming
   session:reject_all()
-  notify("dismissed all suggestions")
+  after_all(session, "dismissed all suggestions")
+end
+
+-- Show or hide the rewrites into written style for this review, and Jev's written-style marks
+-- in place of its error marks (issue #16).
+function actions.written()
+  local session = state.session
+  local written = session:toggle_written()
+  local marks = require("ai-polish.tentative").get(session.bufnr)
+  if marks then
+    marks:show(written and "written" or "errors")
+  end
+  refresh()
 end
 
 local function undo_redo(method)
@@ -225,6 +276,7 @@ local function set_keymaps(buf)
   map(keys.reject_all, actions.reject_all, "reject all suggestions")
   map(keys.undo, actions.undo, "undo the last accept")
   map(keys.redo, actions.redo, "redo the undone accept")
+  map(keys.written, actions.written, "show or hide rewrites into written style")
   map(keys.close, actions.close, "close popup")
   map("<Esc>", actions.close, "close popup")
   for i = 1, 3 do
@@ -239,14 +291,21 @@ end
 ---@param choice integer|nil candidate to put the cursor on (default 1)
 open = function(session, source_win, choice)
   session:prune()
-  if #session.items == 0 then
+  if session:empty() then
     M.close()
     notify("no suggestions left")
     return
   end
   local item = session:current()
-  local row, col = session:range(item)
-  vim.api.nvim_win_set_cursor(source_win, { row + 1, col })
+  local row, col
+  if item then
+    row, col = session:range(item)
+    vim.api.nvim_win_set_cursor(source_win, { row + 1, col })
+  else
+    -- Only rewrites are held: the popup says so where the user is.
+    local cursor = vim.api.nvim_win_get_cursor(source_win)
+    row, col = cursor[1] - 1, cursor[2]
+  end
 
   local opts = config.options.ui
   local win_width = vim.api.nvim_win_get_width(source_win)

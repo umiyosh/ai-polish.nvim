@@ -79,17 +79,17 @@ The installation example above follows the default branch unless you configured 
 
 | Setting | Update behavior |
 | --- | --- |
-| `version = "^0.3.0"` | Recommended: receive 0.3.x releases, without moving to 0.4.0 |
+| `version = "^0.4.0"` | Recommended: receive 0.4.x releases, without moving to 0.5.0 |
 | `tag = "vX.Y.Z"` | Stay on exactly that version (pick one from Releases) |
 | `version = "*"` | Receive the latest release, including new minor/major versions; excludes prerelease tags |
 | `branch = "master", version = false` | Follow development commits instead of releases |
 
 Run `:Lazy update ai-polish.nvim` to update within the selected constraint. Commit your `lazy-lock.json` to reproduce installed revisions; `:Lazy restore` restores them. See lazy.nvim's [versioning](https://lazy.folke.io/spec/versioning) and [lockfile](https://lazy.folke.io/usage/lockfile) documentation.
 
-With [vim-plug](https://github.com/junegunn/vim-plug), add a tag in your existing `plug#begin()` / `plug#end()` block. A wildcard installs the newest matching tag, here the latest 0.3.x; `:PlugUpdate` moves to newer ones:
+With [vim-plug](https://github.com/junegunn/vim-plug), add a tag in your existing `plug#begin()` / `plug#end()` block. A wildcard installs the newest matching tag, here the latest 0.4.x; `:PlugUpdate` moves to newer ones:
 
 ```vim
-Plug 'umiyosh/ai-polish.nvim', { 'tag': 'v0.3.*' }
+Plug 'umiyosh/ai-polish.nvim', { 'tag': 'v0.4.*' }
 ```
 
 This plugin requires **Neovim 0.11+**, including when installed with vim-plug; Vim itself is not supported.
@@ -159,6 +159,7 @@ The popup takes focus. These keys work only inside it:
 | `X` | Reject all remaining suggestions |
 | `u` | Undo the last accept: restores the text and brings the suggestion back with the chosen candidate |
 | `<C-r>` | Redo the undone accept |
+| `S` | Show the rewrites into written style held back in this review (Japanese), and hide them again. Each new check starts with them hidden |
 | `q` / `<Esc>` | Close. Suggestions stay; resume with `:AiPolish review` |
 
 You can keep editing while suggestions are pending. A suggestion whose text you changed is dropped rather than misapplied.
@@ -169,14 +170,14 @@ You can keep editing while suggestions are pending. A suggestion whose text you 
 | --- | --- |
 | In progress | A non-focusable floating spinner in the editor's bottom-right corner (`⠋ AI Polish: proofreading 2/5 · 3 received…`), independent of scrolling and buffer decorations |
 | Suggestions arriving | Gemini's answer streams in. The first suggestion opens the popup right away; later ones join the list in text order, and the count shows `1/3…` until the answer ends. Accept and reject work meanwhile. If you handle every suggestion so far, the popup closes and reopens when the next one arrives |
-| Done | A notification with the count. If the popup could not open (for example, you were in insert mode), you are told to run `:AiPolish review` |
+| Done | A notification with the count. Rewrites into written style held back are counted apart (`2 suggestion(s) · 3 written-style rewrite(s) held (S shows them)`). If the popup could not open (for example, you were in insert mode), you are told to run `:AiPolish review` |
 | Nothing found | `no issues found` |
 | Error suspected | Jev rated the text above 1 but marked nothing: `error suspected (unnaturalness 2) — Gemini is locating it`, and the spinner reads `error suspected · Gemini locating it…` until Gemini's first suggestion |
 | Error | `vim.notify` at ERROR level with the HTTP status, the API error message, or the safety block reason |
 | Partial failure | A WARN when some chunks fail or the answer stops partway; suggestions already received stay |
 | Cancelled | `:AiPolish cancel`, or Cancel in the confirmation dialog |
 
-For a statusline, use `require("ai-polish").status()`. It returns `""` when idle, `AI Polish 2/5` while running, and `AI Polish: 3` while suggestions remain.
+For a statusline, use `require("ai-polish").status()`. It returns `""` when idle, `AI Polish 2/5` while running, and `AI Polish: 3` while suggestions remain (`AI Polish: 3 (+2)` with 2 rewrites into written style held).
 
 ```lua
 -- lualine
@@ -190,11 +191,12 @@ The popup's category and severity labels, and the explanation Gemini writes for 
 When your text is Japanese, Gemini also gets rules tuned in [Kotobae](https://github.com/umiyosh/kotobae):
 
 - Typos, misconversions, particle errors, broken grammar (including restarted phrases), fillers (えっと・あの), voice-input mishearings and mixed plain/polite endings are always fixed.
+- Your register stands. Spoken or casual wording is not an error, and rewrites into written style (並んでて → 並んでいて, めっちゃ → とても) are held back: the popup header says how many there are (`書き言葉にするなら +3件`, `written style +3` in English), and `S` shows them. Quoted dialogue in 「」 is not rewritten. Errors, fillers and mixed endings are never held back.
 - Product names, versions and dates are taken as written. Misheard English names in voice input (タオリ → Tauri) are written in English when the context makes them clear.
 - Consistent plain (だ・である) or polite (です・ます) endings are kept.
 - Meaningless voice-input fragments are deleted rather than replaced with a guessed word.
 - A sentence-final predicate is rewritten as one fix.
-- Repeated characters (よよよよ) are fixed on their own.
+- Repeated characters (よよよよ) are fixed on their own, apart from any rewrite.
 - Answers are short.
 
 English and Chinese text get the same prompt as before.
@@ -265,7 +267,7 @@ Proofreading starts this evaluation alongside Gemini. When Jev rates the text 1,
 
 ### Early underlines (Japanese)
 
-With a Jev key available without prompting, proofreading Japanese text also asks Jev, alongside Gemini, which bunsetsu need a fix (one question per bunsetsu, splitting with the bundled budoux.lua). Within about half a second the places Jev marks get a red wavy underline (`AiPolishTentative`), seconds before Gemini's suggestions. Underlines move with your edits; answers about text you have since edited are dropped. When Gemini's suggestions arrive, the underlines give way to them; cancelling clears them. An explicit evaluation (`:AiPolish evaluate`) shows the same underlines and keeps them until the next proofreading or evaluation, or `:AiPolish clear`; automatic evaluations do not ask for them. The question accepts the writer's own register, so spoken or casual wording is not marked. A 3,000-character text takes about 4 requests; `evaluation.marks.max_requests` caps them per run without a prompt, apart from Gemini's guard. Unlike evaluation batches, a mark request is retried once on 429/529, and a failed one only loses its own underlines. Set `evaluation.marks.enabled = false` to turn them off.
+With a Jev key available without prompting, proofreading Japanese text also asks Jev, alongside Gemini, which bunsetsu need a fix (one question per bunsetsu, splitting with the bundled budoux.lua). Within about half a second the places Jev marks get a red wavy underline (`AiPolishTentative`), seconds before Gemini's suggestions. Underlines move with your edits; answers about text you have since edited are dropped. When Gemini's suggestions arrive, the underlines give way to them; cancelling clears them. An explicit evaluation (`:AiPolish evaluate`) shows the same underlines and keeps them until the next proofreading or evaluation, or `:AiPolish clear`; automatic evaluations do not ask for them. The question accepts the writer's own register, so spoken or casual wording is not marked. Proofreading also asks a second question, for written style; while `S` shows the rewrites into written style, its underlines take the place of the error underlines. A 3,000-character text takes about 4 requests; `evaluation.marks.max_requests` caps them per run without a prompt, apart from Gemini's guard. Unlike evaluation batches, a mark request is retried once on 429/529, and a failed one only loses its own underlines. Set `evaluation.marks.enabled = false` to turn them off.
 
 See [design and validation](docs/jev.md). Try the offline UI with `nvim -u scripts/jev-demo.lua`; its values are fixtures, not model judgments. Personal key mappings and installed plugin revisions are never changed by `setup()`.
 
@@ -317,7 +319,7 @@ require("ai-polish").setup({
   keymaps = {
     accept = "a", reject = "x", next = "]", prev = "[",
     accept_all = "A", reject_all = "X", close = "q",
-    undo = "u", redo = "<C-r>",
+    undo = "u", redo = "<C-r>", written = "S",
   },
 })
 ```

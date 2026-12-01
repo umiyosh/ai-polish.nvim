@@ -93,6 +93,8 @@ M.defaults = {
     close = "q",
     undo = "u",
     redo = "<C-r>",
+    -- Shows the rewrites into written style held back in the current review, and hides them again.
+    written = "S",
   },
 }
 
