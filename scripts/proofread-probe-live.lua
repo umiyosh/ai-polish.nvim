@@ -1,5 +1,6 @@
 -- Checks proofreading quality the way :AiPolish asks Gemini (numbered Japanese text, streamed),
--- to compare two versions of the plugin on the same texts (issue #53). Each text is sent once.
+-- to compare two versions of the plugin on the same texts (issue #53). Each text is sent `--runs`
+-- times (default 1); `--kinds` keeps only the texts of those kinds ("correct", "real-word", ...).
 --
 -- Cases are JSON arrays in either form:
 --   Kotobae's tools/proofread-probe/cases.json: { id, kind, text, expect = { before, after } }
@@ -12,7 +13,7 @@
 -- whether an answer could be read and how many suggestions lacked their text or their fix.
 --
 --   nvim -l scripts/proofread-probe-live.lua <report.json> --cases a.json[,b.json] [--plugin DIR]
---        [--concurrency 4] [--max-usd 0.2] [--dry-run]
+--        [--runs 1] [--kinds k1,k2] [--concurrency 4] [--max-usd 0.2] [--dry-run]
 --   nvim -l scripts/proofread-probe-live.lua --compare <before.json> <after.json>
 --
 -- `--plugin` loads the plugin from DIR instead of this checkout, e.g. an export of master.
@@ -101,14 +102,20 @@ local function score(report)
   return t
 end
 
-local function rewrites_of(r)
+---The rewrites into written style of each run of each text: { [id] = { "a→b / c→d", ... } }.
+local function rewrites_by_id(report)
   local out = {}
-  for _, s in ipairs(r.suggestions or {}) do
-    if s.category == "spoken" then
-      out[#out + 1] = ("%s→%s"):format(s.before, s.after[1])
+  for _, r in ipairs(report) do
+    local run = {}
+    for _, s in ipairs(r.suggestions or {}) do
+      if s.category == "spoken" then
+        run[#run + 1] = ("%s→%s"):format(s.before, s.after[1])
+      end
     end
+    table.sort(run)
+    out[r.id] = out[r.id] or { text = r.text }
+    table.insert(out[r.id], #run > 0 and table.concat(run, " / ") or "（なし）")
   end
-  table.sort(out)
   return out
 end
 
@@ -121,7 +128,7 @@ local function compare(before_path, after_path)
   print("| | 直す前 | 直した後 | 差 | 合否 |")
   print("|---|---|---|---|---|")
   row(
-    ("見つけた数（%d 文中）"):format(b.errors),
+    ("見つけた数（%d 件中）"):format(b.errors),
     b.found,
     a.found,
     math.abs(a.found - b.found) <= 2 and "合格（差 2 件以内）" or "不合格"
@@ -132,7 +139,7 @@ local function compare(before_path, after_path)
     row(("　%s（%d）"):format(k, b.kinds[k][2]), b.kinds[k][1], (a.kinds[k] or { 0 })[1])
   end
   row(
-    ("余計な指摘（%d 文中）"):format(b.clean),
+    ("余計な指摘（%d 件中）"):format(b.clean),
     b.alarms,
     a.alarms,
     a.alarms <= b.alarms and "合格（増えない）" or "不合格"
@@ -146,8 +153,8 @@ local function compare(before_path, after_path)
   )
   row("失敗した問い", b.failed, a.failed)
   row("位置が決まらず捨てた指摘", b.unlocatable, a.unlocatable)
-  row("書き言葉への書き換えが付いた文", b.with_rewrites, a.with_rewrites)
-  row("誤りが書き換えに隠れた文", #b.hidden, #a.hidden)
+  row("書き言葉への書き換えが付いた回", b.with_rewrites, a.with_rewrites)
+  row("誤りが書き換えに隠れた回", #b.hidden, #a.hidden)
   row("最初の文字まで（中央値・秒）", ("%.2f"):format(b.first_byte), ("%.2f"):format(a.first_byte))
   row("最初の指摘まで（中央値・秒）", ("%.2f"):format(b.first), ("%.2f"):format(a.first))
   row("全部届くまで（中央値・秒）", ("%.2f"):format(b.total), ("%.2f"):format(a.total))
@@ -158,20 +165,22 @@ local function compare(before_path, after_path)
       .. " / 直した後 "
       .. table.concat(a.hidden, ", ")
   )
-  print("\n書き言葉への書き換えが直す前と後で違う文:")
-  local by_id = {}
-  for _, r in ipairs(before) do
-    by_id[r.id] = r
-  end
-  for _, r in ipairs(after) do
-    local x, y = rewrites_of(by_id[r.id] or {}), rewrites_of(r)
-    if table.concat(x, "\n") ~= table.concat(y, "\n") then
+  print("\n書き言葉への書き換えが直す前と後で違う文（回ごと）:")
+  local x, y = rewrites_by_id(before), rewrites_by_id(after)
+  local ids = vim.tbl_keys(y)
+  table.sort(ids)
+  for _, id in ipairs(ids) do
+    local bx, ay = x[id] or {}, y[id]
+    local sorted_b, sorted_a = vim.deepcopy(bx), vim.deepcopy(ay)
+    table.sort(sorted_b)
+    table.sort(sorted_a)
+    if table.concat(sorted_b, "\n") ~= table.concat(sorted_a, "\n") then
       print(
         ("- %s %s\n  直す前: %s\n  直した後: %s"):format(
-          r.id,
-          r.text,
-          table.concat(x, " / "),
-          table.concat(y, " / ")
+          id,
+          ay.text,
+          table.concat(bx, " ｜ "),
+          table.concat(ay, " ｜ ")
         )
       )
     end
@@ -198,12 +207,17 @@ if vim.uv.fs_stat(out) then
   return print(out .. " exists; nothing sent")
 end
 local cases = {}
+local kinds = option("--kinds") and vim.split(option("--kinds"), ",")
 for _, path in ipairs(vim.split(assert(option("--cases"), "pass --cases"), ",")) do
   for _, c in ipairs(read(path)) do
     if c.wrong then
       c.kind, c.expect = "real-word", { before = c.wrong, after = c.right }
     end
-    cases[#cases + 1] = c
+    if not kinds or vim.tbl_contains(kinds, c.kind) then
+      for _ = 1, tonumber(option("--runs", "1")) do
+        cases[#cases + 1] = c
+      end
+    end
   end
 end
 local price = config.pricing(config.options.model)
@@ -212,7 +226,7 @@ local function cost_of(usage)
   return (usage.promptTokenCount or 0) / 1e6 * price.input_per_mtok
     + ((usage.candidatesTokenCount or 0) + (usage.thoughtsTokenCount or 0)) / 1e6 * price.output_per_mtok
 end
-print(("%d texts from %s, model %s"):format(#cases, root, config.options.model))
+print(("%d requests from %s, model %s"):format(#cases, root, config.options.model))
 if vim.tbl_contains(arg, "--dry-run") then
   return
 end
