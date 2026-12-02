@@ -11,13 +11,16 @@ local LANGUAGE = {
   ["zh-Hant"] = "Traditional Chinese",
 }
 
--- Category / severity labels, and the note on written style in the popup header (issue #16).
+-- Category / severity labels, the note on written style in the popup header (issue #16), and what
+-- the popup says when there is nothing to fix or to rewrite (issue #51).
 -- English uses the schema values as-is.
 local LABELS = {
   en = {
     spoken = "written style",
     written_held = "written style +%d",
     written_on = "written style on",
+    no_issues = "no issues",
+    written_none = "nothing to rewrite into written style",
   },
   ja = {
     typo = "誤字",
@@ -29,6 +32,8 @@ local LABELS = {
     spoken = "書き言葉",
     written_held = "書き言葉にするなら +%d件",
     written_on = "書き言葉で表示中",
+    no_issues = "問題なし",
+    written_none = "書き言葉にする所はありません",
     critical = "重大",
     warning = "警告",
     suggestion = "提案",
@@ -44,6 +49,8 @@ local LABELS = {
     spoken = "書面語",
     written_held = "改為書面語 +%d 則",
     written_on = "書面語顯示中",
+    no_issues = "沒有問題",
+    written_none = "沒有需要改為書面語的地方",
     critical = "嚴重",
     warning = "警告",
     suggestion = "建議",
@@ -59,6 +66,8 @@ local LABELS = {
     spoken = "书面语",
     written_held = "改为书面语 +%d 条",
     written_on = "书面语显示中",
+    no_issues = "没有问题",
+    written_none = "没有需要改为书面语的地方",
     critical = "严重",
     warning = "警告",
     suggestion = "建议",

@@ -172,9 +172,25 @@ local function evaluation_target(bufnr, req)
   return { whole = req.whole, range = { row0, col0, er, ec } }
 end
 
----Open the review on suggestions that just came in, when the user is still looking at the
----buffer in Normal mode (as before streaming).
+---The review of a check, made when the first suggestion is placed or when the check has to show
+---that there is none.
+local function review_of(bufnr, req)
+  if not req.session then
+    req.session = session.create(bufnr, {}, evaluation_target(bufnr, req))
+    req.session.streaming = not req.done or nil
+  end
+  return req.session
+end
+
+---Open the review of a check when the user is still looking at the buffer in Normal mode (as
+---before streaming): on the suggestions that just came in, or on "no issues".
 local function open_review(bufnr, req, s)
+  -- Already showing this review, as "no issues", perhaps with the focus: redraw it where it is.
+  local shown = popup.context()
+  if shown and shown.session == s then
+    req.opened = true
+    return popup.open(s, shown.source_win)
+  end
   local win = vim.api.nvim_get_current_win()
   if vim.api.nvim_win_get_buf(win) == bufnr and vim.api.nvim_get_mode().mode == "n" then
     req.opened = true
@@ -204,6 +220,8 @@ local function consider(bufnr, req)
     req.quiet, req.held = true, {}
     quiet[bufnr] = req
     req.spinner.stop()
+    -- The check the user started answers "no issues" in the review, where S stays at hand (#51).
+    open_review(bufnr, req, review_of(bufnr, req))
     -- Checking again is the way back to Gemini, as Kotobae's C; name the user's own key for it.
     local panel = require("ai-polish.evaluation_panel")
     local key = req.whole and panel.mapping(bufnr, "n", "buffer") or panel.mapping(bufnr, "x", "selection")
@@ -235,13 +253,24 @@ local function arrive(bufnr, req, i, sugs)
     return
   end
   if req.quiet then
-    -- Placed only when revealed, where the anchors are then.
-    req.held[#req.held + 1] = { i = i, sugs = sugs }
+    -- Placed only when revealed, where the anchors are then. Rewrites into written style go in
+    -- the review now, where they wait for S as in any check (issue #51).
+    local held = vim.tbl_filter(function(s)
+      return s.category ~= "spoken"
+    end, sugs)
+    if #held > 0 then
+      req.held[#req.held + 1] = { i = i, sugs = held }
+    end
     -- A cleared check keeps streaming into its own `held`, which nothing reveals any more.
-    if breaks_quiet(sugs) and quiet[bufnr] == req then
+    if quiet[bufnr] ~= req then
+      return
+    end
+    if breaks_quiet(held) then
       reveal(bufnr)
     end
-    return
+    sugs = vim.tbl_filter(function(s)
+      return s.category == "spoken"
+    end, sugs)
   end
   local items, dropped = req.arrivals:place(i, sugs)
   req.dropped = req.dropped + dropped
@@ -251,13 +280,8 @@ local function arrive(bufnr, req, i, sugs)
   if #items == 0 then
     return
   end
-  local s = req.session
-  if s then
-    s:add(items)
-  else
-    s = session.create(bufnr, items, evaluation_target(bufnr, req))
-    s.streaming, req.session = true, s
-  end
+  local s = review_of(bufnr, req)
+  s:add(items)
   -- Rewrites into written style held back are not suggestions shown: they neither count as
   -- received nor open the review (issue #16).
   local shown = #vim.tbl_filter(function(it)
@@ -291,8 +315,14 @@ local function finish(bufnr, req, errors)
   if req.quiet then
     -- Keep the anchors and what Gemini wrote for `:AiPolish review`.
     req.finished, req.errors = true, errors
+    if req.session then
+      req.session.streaming = nil
+      popup.update(req.session)
+    end
     return
   end
+  -- A check with nothing to show still answers in the review (issue #51), but not one that failed.
+  local summary = not req.opened and #errors == 0 and review_of(bufnr, req)
   req.done = true
   pcall(vim.api.nvim_buf_del_extmark, bufnr, region_ns, req.mark)
   req.arrivals:clear()
@@ -301,6 +331,9 @@ local function finish(bufnr, req, errors)
   if s then
     s.streaming, s.waiting = nil, nil
     popup.update(s)
+  end
+  if summary then
+    open_review(bufnr, req, summary)
   end
 
   if #errors > 0 and received == 0 and #errors == #req.chunks then
@@ -342,7 +375,8 @@ end
 function reveal(bufnr)
   local req = quiet[bufnr]
   quiet[bufnr] = nil
-  req.quiet, req.revealed = false, true
+  -- The user asked to see it, so it opens again even if the "no issues" review was closed.
+  req.quiet, req.revealed, req.opened, req.offered = false, true, false, false
   if not req.finished then
     req.spinner = progress.start(bufnr)
     req.on_received()
@@ -356,14 +390,26 @@ function reveal(bufnr)
   end
 end
 
+---The buffer a command is about. Run from the review, it is the text under review, as Kotobae's
+---C checks the text of its popup: the review closes and the cursor is back in that text.
+local function under_review(bufnr)
+  if bufnr == 0 then
+    bufnr = vim.api.nvim_get_current_buf()
+  end
+  local shown = popup.context()
+  if shown and bufnr == shown.buf then
+    popup.close()
+    return vim.api.nvim_get_current_buf()
+  end
+  return bufnr
+end
+
 ---Proofread a region of a buffer (0-based, end-exclusive). Omit `range` for the whole buffer.
 ---@param opts? { bufnr?: integer, range?: { integer, integer, integer, integer } }
 function M.proofread(opts)
   opts = opts or {}
   local bufnr = opts.bufnr or vim.api.nvim_get_current_buf()
-  if bufnr == 0 then
-    bufnr = vim.api.nvim_get_current_buf()
-  end
+  bufnr = under_review(bufnr)
   local r = opts.range
   if not r then
     local last = vim.api.nvim_buf_line_count(bufnr) - 1
@@ -545,7 +591,7 @@ function M.cancel(bufnr)
 end
 
 function M.review(bufnr)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = under_review(bufnr or 0)
   if quiet[bufnr] then
     return reveal(bufnr)
   end

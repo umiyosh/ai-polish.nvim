@@ -13,12 +13,12 @@ local function oneline(s)
   return (s:gsub("\n", "↵"))
 end
 
--- Keys that do something when no suggestion is shown, only rewrites held for written style.
+-- Keys that do something when no suggestion is shown.
 local SUMMARY = { written = true, close = true }
 
----@param written boolean the review has rewrites to show or hide with S
----@param summary boolean nothing is shown, only rewrites are held
-local function hint_line(keys, written, summary)
+---S is always offered, as Kotobae's button is (issue #51).
+---@param summary boolean no suggestion is shown
+local function hint_line(keys, summary)
   local parts = {}
   local labels = {
     { "accept", "accept" },
@@ -32,8 +32,7 @@ local function hint_line(keys, written, summary)
     { "close", "close" },
   }
   for _, l in ipairs(labels) do
-    local useful = (l[1] ~= "written" or written) and (not summary or SUMMARY[l[1]])
-    if keys[l[1]] and useful then
+    if keys[l[1]] and (not summary or SUMMARY[l[1]]) then
       parts[#parts + 1] = keys[l[1]] .. " " .. l[2]
     end
   end
@@ -50,8 +49,8 @@ local function written_note(session)
   end
 end
 
----Build popup lines and highlight spans. With no suggestion shown, only rewrites held for written
----style, the popup says what S would add. Exposed for tests.
+---Build popup lines and highlight spans. With no suggestion shown, the popup says there is no
+---issue and what S would add (Kotobae: 問題なし, issue #51). Exposed for tests.
 ---@return string[] lines, table[] highlights { row, col, end_col, group }, table<integer, integer> candidate_rows
 function M.render_lines(session, width)
   local item = session:current()
@@ -64,7 +63,8 @@ function M.render_lines(session, width)
   end
 
   local note = written_note(session)
-  local head = item and ("%s · %s"):format(locale.label(item.category), locale.label(item.severity)) or note
+  local head = item and ("%s · %s"):format(locale.label(item.category), locale.label(item.severity))
+    or (locale.label("no_issues") .. (note and " · " .. note or ""))
   -- "…" while Gemini is still writing: more suggestions may come (Kotobae: 受信中).
   local more = session.streaming and "…" or ""
   local count = item and ("%d/%d%s"):format(session.index, #session.items, more) or more
@@ -73,7 +73,7 @@ function M.render_lines(session, width)
   end
   local pad = math.max(2, width - vim.fn.strdisplaywidth(head) - vim.fn.strdisplaywidth(count))
   add(head .. string.rep(" ", pad) .. count, "AiPolishTitle")
-  local hint = hint_line(config.options.keymaps, note ~= nil, not item)
+  local hint = hint_line(config.options.keymaps, not item)
   if not item then
     add("")
     add(hint, "AiPolishHint")
@@ -149,22 +149,26 @@ end
 local open -- forward declaration
 
 local function refresh(choice)
-  if not state then
-    return
+  if state then
+    open(state.session, state.source_win, choice)
   end
-  local session, win = state.session, state.source_win
-  if session:empty() then
-    M.close()
-    -- Every suggestion so far is handled but Gemini is still writing: the next one reopens the
-    -- popup, as Kotobae shows the next arrival on its own.
-    if session.streaming then
-      session.waiting = true
-    else
-      notify("review finished")
-    end
-    return
+end
+
+---Redraw after a suggestion was accepted, rejected or redone. Handling the last one ends the
+---review; a review that had nothing to handle stays open on "no issues" (issue #51).
+local function handled(choice)
+  local session = state.session
+  if not session:empty() then
+    return refresh(choice)
   end
-  open(session, win, choice)
+  M.close()
+  -- Every suggestion so far is handled but Gemini is still writing: the next one reopens the
+  -- popup, as Kotobae shows the next arrival on its own.
+  if session.streaming then
+    session.waiting = true
+  else
+    notify("review finished")
+  end
 end
 
 local function candidate_under_cursor()
@@ -179,12 +183,12 @@ function actions.accept(n)
   if not ok then
     notify("skipped: " .. err, vim.log.levels.WARN)
   end
-  refresh()
+  handled()
 end
 
 function actions.reject()
   state.session:reject()
-  refresh()
+  handled()
 end
 
 function actions.next()
@@ -208,6 +212,12 @@ local function after_all(session, msg)
   end
 end
 
+---Something S would show: a held rewrite, a Jev mark of written style, or Gemini still writing.
+local function written_ahead(session)
+  local marks = require("ai-polish.tentative").get(session.bufnr)
+  return #session.held > 0 or session.streaming or (marks ~= nil and marks:count("written") > 0)
+end
+
 function actions.accept_all()
   local session = state.session
   local applied, skipped = session:accept_all()
@@ -224,9 +234,12 @@ function actions.reject_all()
 end
 
 -- Show or hide the rewrites into written style for this review, and Jev's written-style marks
--- in place of its error marks (issue #16).
+-- in place of its error marks (issue #16). With nothing to show, S says so (issue #51).
 function actions.written()
   local session = state.session
+  if not session.written and not written_ahead(session) then
+    return notify(locale.label("written_none"))
+  end
   local written = session:toggle_written()
   local marks = require("ai-polish.tentative").get(session.bufnr)
   if marks then
@@ -241,7 +254,7 @@ local function undo_redo(method)
     notify(result, vim.log.levels.WARN)
     return
   end
-  refresh(type(result) == "number" and result or nil)
+  handled(type(result) == "number" and result or nil)
 end
 
 function actions.undo()
@@ -290,8 +303,8 @@ end
 ---@param source_win integer
 ---@param choice integer|nil candidate to put the cursor on (default 1)
 open = function(session, source_win, choice)
-  session:prune()
-  if session:empty() then
+  -- Suggestions whose text was edited away end the review; one that had none says "no issues".
+  if session:prune() > 0 and session:empty() then
     M.close()
     notify("no suggestions left")
     return
