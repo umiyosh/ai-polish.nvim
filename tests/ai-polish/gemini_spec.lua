@@ -265,6 +265,22 @@ describe("the answer form", function()
     assert.truthy(system("ja"):find('"spoken"', 1, true))
     assert.falsy(system("en"):find("spoken", 1, true))
   end)
+
+  -- Without the schema, correct texts drew preference fixes and a rewrite turned a "that is enough"
+  -- into a request (#53 review). Kotobae's prompt shows the empty answer and kept them at 0; the
+  -- answer form repeats what not to report.
+  it("shows the empty answer and repeats what not to report", function()
+    for _, language in ipairs({ "ja", "en" }) do
+      local s = system(language)
+      local form = s:sub((assert(s:find("Answer with one JSON object", 1, true))))
+      assert.truthy(form:find('{"suggestions":[]}', 1, true), language)
+      assert.truthy(form:find("equally correct", 1, true), language)
+    end
+    local form = system("ja"):sub((system("ja"):find("Answer with one JSON object", 1, true)))
+    for _, rule in ipairs({ "話し言葉として正しい", "元の意味", "依頼" }) do
+      assert.truthy(form:find(rule, 1, true), rule)
+    end
+  end)
 end)
 
 describe("gemini.proofread_stream", function()
