@@ -65,6 +65,58 @@ local JAPANESE = [[
 - 誤り（余分な文字や同じ文字の繰り返しを含む）がある箇所は、書き言葉への書き換えにまとめず、誤りだけを直す提案を別に出してください（例: 「泣いちゃったよよよよ。」は「よよよよ」→「よ」を typo として、「泣いちゃった」→「泣いてしまった」を spoken として、別々に出す）。
 - `message` は修正の理由だけを1文で短く書いてください。出力する JSON には改行や字下げの空白を入れず、1行で書いてください。]]
 
+-- Gemini writes a suggestion's fields in the order it is shown them: with `message` and
+-- `category` written before the text to fix, the answer let 正読 (for 精読) pass in 10 of 10 runs,
+-- and with the place and the text first, in none of 48 (#23; scripts/real-word-errors-live.lua).
+-- The order is that of the rules above: where, what to fix, the fix, then why.
+-- A response schema would enforce this form, but with one Gemini 3.8 waits 10-20 s before the
+-- first character (#53), so the prompt shows it instead and the client drops what it cannot read.
+-- Numbered requests name places by bunsetsu numbers instead of quoting context.
+M.fields = {
+  context = { "before", "after", "context_before", "context_after", "message", "category" },
+  numbered = { "from", "to", "before", "after", "message", "category" },
+}
+
+local SAMPLE = {
+  from = "1",
+  to = "2",
+  before = '"..."',
+  after = '["..."]',
+  context_before = '"..."',
+  context_after = '"..."',
+  message = '"..."',
+  category = '"..."',
+}
+
+---The answer form, with the categories allowed. Only Japanese is numbered, so only it may answer
+---with rewrites into written style.
+---@param numbered boolean
+local function answer_form(numbered)
+  local fields = numbered and M.fields.numbered or M.fields.context
+  local sample = vim.tbl_map(function(f)
+    return ('"%s":%s'):format(f, SAMPLE[f])
+  end, fields)
+  local categories = vim.list_extend(vim.deepcopy(M.categories), numbered and { M.SPOKEN } or {})
+  return table.concat({
+    "",
+    "Answer with one JSON object in exactly this form, and nothing else:",
+    ('{"suggestions":[{%s}]}'):format(table.concat(sample, ",")),
+    ("- Write all %d fields of every suggestion, in exactly this order: %s."):format(
+      #fields,
+      table.concat(fields, ", ")
+    ),
+    "- `after` is an array of 1 to 3 strings"
+      .. (numbered and "; `from` and `to` are integers" or "")
+      .. "; every other field is a string.",
+    "- `category` is one of: " .. table.concat(
+      vim.tbl_map(function(c)
+        return ('"%s"'):format(c)
+      end, categories),
+      ", "
+    ) .. ".",
+  }, "\n")
+end
+
 ---@param opts { filetype?: string, language: string, instructions?: string, numbered?: boolean, japanese?: boolean }
 function M.system(opts)
   local parts = { BASE:format(opts.numbered and NUMBERED or CONTEXT) .. (opts.japanese and JAPANESE or "") }
@@ -75,6 +127,7 @@ function M.system(opts)
       opts.filetype
     )
   end
+  parts[#parts + 1] = answer_form(opts.numbered == true)
   if opts.instructions and opts.instructions ~= "" then
     parts[#parts + 1] = "\nAdditional instructions from the user:\n" .. opts.instructions
   end
@@ -88,57 +141,6 @@ function M.user(text, numbered)
     .. "\n<<<TEXT\n"
     .. text
     .. "\nTEXT>>>"
-end
-
--- Gemini writes a suggestion's fields in the order of `propertyOrdering`. Left out, it follows the
--- order of the JSON, which vim.json.encode takes from Lua's table order and so changes with each
--- Neovim process: with `message` and `category` written before the text to fix, the answer let
--- 正読 (for 精読) pass in 10 of 10 runs, and with the place and the text first, in none of 48 (#23;
--- scripts/real-word-errors-live.lua). The order is that of the rules above: where, what to fix,
--- the fix, then why.
-local CONTEXT_FIELDS = { "before", "after", "context_before", "context_after", "message", "category" }
-local NUMBERED_FIELDS = { "from", "to", "before", "after", "message", "category" }
-
-M.schema = {
-  type = "object",
-  properties = {
-    suggestions = {
-      type = "array",
-      items = {
-        type = "object",
-        properties = {
-          before = { type = "string", description = "Exact substring of the input to replace." },
-          after = {
-            type = "array",
-            items = { type = "string" },
-            minItems = 1,
-            maxItems = 3,
-            description = "Replacement candidates, best first.",
-          },
-          context_before = { type = "string" },
-          context_after = { type = "string" },
-          message = { type = "string" },
-          category = { type = "string", enum = M.categories },
-        },
-        required = CONTEXT_FIELDS,
-        propertyOrdering = CONTEXT_FIELDS,
-      },
-    },
-  },
-  required = { "suggestions" },
-}
-
--- Numbered requests name places by bunsetsu numbers instead of quoting context. Only Japanese is
--- numbered, so only it may answer with rewrites into written style.
-M.numbered_schema = vim.deepcopy(M.schema)
-do
-  local item = M.numbered_schema.properties.suggestions.items
-  item.properties.context_before, item.properties.context_after = nil, nil
-  item.properties.category = { type = "string", enum = vim.list_extend(vim.deepcopy(M.categories), { M.SPOKEN }) }
-  item.properties.from = { type = "integer", description = "Number of the first phrase containing the fix." }
-  item.properties.to = { type = "integer", description = "Number of the last phrase containing the fix." }
-  item.properties.before.description = "Minimal exact substring to replace, inside phrases from..to, without markers."
-  item.required, item.propertyOrdering = NUMBERED_FIELDS, NUMBERED_FIELDS
 end
 
 return M

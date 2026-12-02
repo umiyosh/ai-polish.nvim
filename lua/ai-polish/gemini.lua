@@ -18,9 +18,10 @@ local MAX_OUTPUT_TOKENS = 16384
 function M.build_body(text, ctx)
   local opts = config.options
   local split = ctx.split
+  -- JSON mode without a response schema: with one Gemini 3.8 waits 10-20 s before answering
+  -- (#53). The system prompt shows the form instead.
   local generation = {
     responseMimeType = "application/json",
-    responseJsonSchema = split and prompt.numbered_schema or prompt.schema,
     maxOutputTokens = MAX_OUTPUT_TOKENS,
     temperature = opts.temperature,
   }
@@ -80,25 +81,30 @@ local function str(v)
   return type(v) == "string" and v or nil
 end
 
----Validate one raw suggestion. Returns nil for items that are unusable.
+---Validate one raw suggestion. Returns nil for items that are unusable, and true as the second
+---value when the item is not in the asked form (no text to fix, or no fix) rather than one that
+---merely changes nothing.
+---@return table|nil suggestion, boolean|nil unreadable
 local function normalize(item)
-  if type(item) ~= "table" then
+  if type(item) ~= "table" or type(item.before) ~= "string" then
+    return nil, true
+  end
+  local before = item.before
+  if before == "" then
     return nil
   end
-  local before = str(item.before)
-  if not before or before == "" then
-    return nil
-  end
-  local after = {}
-  local seen = {}
+  local after, seen, written = {}, {}, false
   for _, a in ipairs(type(item.after) == "table" and item.after or { item.after }) do
-    if type(a) == "string" and a ~= before and not seen[a] then
-      seen[a] = true
-      after[#after + 1] = a
+    if type(a) == "string" then
+      written = true
+      if a ~= before and not seen[a] then
+        seen[a] = true
+        after[#after + 1] = a
+      end
     end
   end
   if #after == 0 then
-    return nil
+    return nil, not written
   end
   local known = vim.tbl_contains(prompt.categories, item.category) or item.category == prompt.SPOKEN
   local category = known and item.category or "style"
@@ -234,8 +240,9 @@ end
 ---review never comes twice.
 ---@param text string
 ---@param ctx { filetype?: string, language?: string, split?: { units: ai_polish.Unit[] } }
+---Suggestions not in the asked form are dropped one by one; `on_done` gets how many.
 ---@param on_suggestions fun(suggestions: table[])
----@param on_done fun(err: string|nil, usage: table|nil)
+---@param on_done fun(err: string|nil, usage: table|nil, unreadable: integer)
 ---@return { cancel: fun() }
 function M.proofread_stream(text, ctx, on_suggestions, on_done)
   local key, key_err = config.api_key()
@@ -259,14 +266,16 @@ function M.proofread_stream(text, ctx, on_suggestions, on_done)
 
   local function attempt(n)
     local decoder, answer = stream.decoder(), stream.answer()
-    local failure
+    local failure, unreadable = nil, 0
     local function read(events)
       for _, data in ipairs(events) do
         local raws, err = answer.read(data)
         failure = failure or err
         local valid = {}
         for _, raw in ipairs(raws or {}) do
-          valid[#valid + 1] = normalize(raw)
+          local s, bad = normalize(raw)
+          valid[#valid + 1] = s
+          unreadable = unreadable + (bad and 1 or 0)
         end
         if #valid > 0 and not handle.cancelled then
           delivered = delivered + #valid
@@ -293,11 +302,11 @@ function M.proofread_stream(text, ctx, on_suggestions, on_done)
       end
       local err = M.http_error(res)
       if err then
-        return on_done(err, answer.usage)
+        return on_done(err, answer.usage, unreadable + answer.invalid)
       end
       read(decoder.finish())
       local ok, ferr = answer.finish()
-      on_done(failure or (not ok and ferr) or nil, answer.usage)
+      on_done(failure or (not ok and ferr) or nil, answer.usage, unreadable + answer.invalid)
     end)
   end
   attempt(0)

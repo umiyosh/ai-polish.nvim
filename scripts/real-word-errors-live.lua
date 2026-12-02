@@ -48,10 +48,9 @@ if only then
 end
 local order = option("--order")
 if order then
-  for _, schema in ipairs({ prompt.schema, prompt.numbered_schema }) do
-    local item = schema.properties.suggestions.items
-    item.propertyOrdering = vim.tbl_filter(function(field)
-      return item.properties[field] ~= nil
+  for form, fields in pairs(prompt.fields) do
+    prompt.fields[form] = vim.tbl_filter(function(field)
+      return vim.tbl_contains(fields, field)
     end, vim.split(order, ","))
   end
 end
