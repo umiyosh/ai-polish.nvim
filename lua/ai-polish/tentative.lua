@@ -79,6 +79,15 @@ function Tentative:show(measure)
   self.measure = measure
 end
 
+---How many marks of `measure` are in the buffer, underlined or not.
+---@param measure ai_polish.Measure
+function Tentative:count(measure)
+  if self.closed or not vim.api.nvim_buf_is_valid(self.bufnr) then
+    return 0
+  end
+  return #vim.api.nvim_buf_get_extmarks(self.bufnr, self:ns_of(measure), 0, -1, {})
+end
+
 local function before(ar, ac, br, bc)
   return ar < br or (ar == br and ac < bc)
 end

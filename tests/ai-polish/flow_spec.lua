@@ -49,7 +49,9 @@ local function nsug(req, near, before, after)
   return s
 end
 
+-- Every check opens the review, which has the focus; leave it before opening another buffer.
 local function open_buffer(lines)
+  popup.close()
   vim.cmd("enew!")
   local b = vim.api.nvim_get_current_buf()
   vim.bo[b].bufhidden = "wipe"
@@ -191,7 +193,7 @@ describe("proofreading flow", function()
     open_buffer({ "完璧な文章。" })
     vim.cmd("AiPolish")
     wait_idle()
-    assert.is_false(popup.is_open())
+    assert.is_true(popup.is_open())
     assert.matches("no issues found", last_message())
   end)
 
@@ -229,7 +231,7 @@ describe("proofreading flow", function()
       end
       vim.cmd("AiPolish")
       wait_idle()
-      assert.is_false(popup.is_open())
+      assert.is_true(popup.is_open())
       assert.truthy(last_message():find("no issues found · 1 written-style rewrite(s) held", 1, true))
       vim.cmd("AiPolish review")
       assert.is_true(popup.is_open())
@@ -253,6 +255,107 @@ describe("proofreading flow", function()
       vim.cmd("AiPolish")
       wait_idle()
       assert.equals("AI Polish: 1 (+1)", polish.status(b))
+    end)
+  end)
+
+  -- Issue #51: every check the user starts opens the review, and S is always offered, as Kotobae.
+  describe("the review after a check", function()
+    local function rewrite(req, near, before, after)
+      local s = nsug(req, near, before, after)
+      s.category = "spoken"
+      return s
+    end
+
+    local function popup_lines()
+      return vim.api.nvim_buf_get_lines(popup.context().buf, 0, -1, false)
+    end
+
+    before_each(function()
+      polish.setup({ api_key = "k", locale = "ja" })
+    end)
+
+    it("(a) opens with no issues and offers S when the check finds nothing", function()
+      open_buffer({ "完璧な文章です。" })
+      vim.cmd("AiPolish")
+      wait_idle()
+      assert.is_true(popup.is_open())
+      local l = popup_lines()
+      assert.truthy(l[1]:find("問題なし", 1, true), l[1])
+      assert.falsy(l[1]:find("書き言葉", 1, true), l[1])
+      assert.truthy(l[#l]:find("S written", 1, true), l[#l])
+    end)
+
+    it("(b) opens on rewrites alone and shows them with S", function()
+      local b = open_buffer({ "今日はめっちゃ良い天気です。" })
+      reply = function(req)
+        return gemini_reply({ rewrite(req, "めっちゃ", "めっちゃ", "とても") })
+      end
+      vim.cmd("AiPolish")
+      wait_idle()
+      assert.is_true(popup.is_open())
+      assert.truthy(
+        popup_lines()[1]:find("問題なし · 書き言葉にするなら +1件", 1, true),
+        popup_lines()[1]
+      )
+      assert.truthy(last_message():find("(S shows them)", 1, true), last_message())
+      vim.cmd("normal S")
+      assert.equals("めっちゃ", popup.context().session:current().before)
+      popup._actions.accept()
+      assert.same({ "今日はとても良い天気です。" }, lines(b))
+    end)
+
+    it("(c) says there is nothing to rewrite when S has nothing to show", function()
+      open_buffer({ "完璧な文章です。" })
+      vim.cmd("AiPolish")
+      wait_idle()
+      vim.cmd("normal S")
+      assert.truthy(last_message():find("書き言葉にする所はありません", 1, true), last_message())
+      assert.is_true(popup.is_open())
+      assert.truthy(popup_lines()[1]:find("問題なし", 1, true))
+      assert.falsy(popup_lines()[1]:find("書き言葉で表示中", 1, true))
+    end)
+
+    it("(d) reviews errors as before, with S offered whether or not rewrites are held", function()
+      local b = open_buffer({ "今日わ天気がめっちゃ良いです。" })
+      reply = function(req)
+        return gemini_reply({
+          nsug(req, "今日わ", "わ", "は"),
+          rewrite(req, "めっちゃ", "めっちゃ", "とても"),
+        })
+      end
+      vim.cmd("AiPolish")
+      wait_idle()
+      local l = popup_lines()
+      assert.truthy(l[1]:find("^誤字 · 警告"), l[1])
+      assert.truthy(l[1]:find("書き言葉にするなら +1件  1/1", 1, true), l[1])
+      assert.truthy(l[#l]:find("S written", 1, true))
+      popup._actions.accept()
+      assert.truthy(popup_lines()[1]:find("書き言葉にするなら +1件", 1, true))
+      popup.close()
+
+      vim.api.nvim_buf_set_lines(b, 0, -1, false, { "今日わ良い天気です。" })
+      reply = function(req)
+        return gemini_reply({ nsug(req, "今日わ", "わ", "は") })
+      end
+      vim.cmd("AiPolish")
+      wait_idle()
+      l = popup_lines()
+      assert.falsy(l[1]:find("書き言葉", 1, true), l[1])
+      assert.truthy(l[#l]:find("S written", 1, true), l[#l])
+      popup._actions.accept()
+      assert.is_false(popup.is_open())
+      assert.matches("review finished", last_message())
+    end)
+
+    it("does not open over a failed check", function()
+      open_buffer({ "完璧な文章です。" })
+      reply = function()
+        return { status = 500, body = "boom" }
+      end
+      vim.cmd("AiPolish")
+      wait_idle()
+      vim.wait(100)
+      assert.is_false(popup.is_open())
     end)
   end)
 
@@ -604,6 +707,12 @@ describe("proofreading flow", function()
       gemini.on_data("data: " .. vim.json.encode({ candidates = { candidate } }) .. "\n\n")
     end
 
+    -- The suggestion the review shows; nil while it says "no issues" (issue #51).
+    local function shown()
+      assert.is_true(popup.is_open())
+      return popup.context().session:current()
+    end
+
     -- A wording fix by default: only typos and grammar errors end the quiet.
     local function suggest(category)
       send('{"suggestions":[' .. fix("今日わ", "わ", "は", category or "style") .. "]}", "STOP")
@@ -617,12 +726,61 @@ describe("proofreading flow", function()
       answer_jev(0)
       assert.truthy(last_message():find("no issues found", 1, true))
       suggest()
-      assert.is_false(popup.is_open())
+      assert.is_nil(shown())
       assert.is_nil(session.get(b))
       vim.cmd("AiPolish review")
       assert.is_true(popup.is_open())
       popup._actions.accept()
       assert.same({ "今日は良い天気です。" }, lines(b))
+    end)
+
+    -- Issue #51: the quiet check opens the review too, and S shows the rewrites Gemini writes.
+    it("opens with no issues and shows Gemini's rewrites with S", function()
+      polish.setup({ api_key = "k", locale = "ja" })
+      local b = open_buffer({ "今日はめっちゃ良い天気です。" })
+      vim.cmd("AiPolish")
+      gemini_body = requests[#requests].body
+      answer_jev(0)
+      assert.is_true(popup.is_open())
+      local head = function()
+        return vim.api.nvim_buf_get_lines(popup.context().buf, 0, 1, false)[1]
+      end
+      assert.truthy(head():find("問題なし", 1, true), head())
+      send('{"suggestions":[' .. fix("めっちゃ", "めっちゃ", "とても", "spoken") .. "]}", "STOP")
+      gemini.cb({ status = 200, body = "" })
+      assert.truthy(head():find("問題なし · 書き言葉にするなら +1件", 1, true), head())
+      vim.cmd("normal S")
+      assert.equals("めっちゃ", popup.context().session:current().before)
+      popup._actions.accept()
+      assert.same({ "今日はとても良い天気です。" }, lines(b))
+    end)
+
+    it("turns the focused no-issues review to the typo fix that ends the quiet", function()
+      polish.setup({ api_key = "k", locale = "ja" })
+      open_buffer({ "今日わ良い天気です。" })
+      vim.cmd("AiPolish")
+      gemini_body = requests[#requests].body
+      answer_jev(0)
+      assert.is_nil(shown())
+      -- While Gemini is still writing.
+      send('{"suggestions":[' .. fix("今日わ", "わ", "は", "typo"))
+      local head = vim.api.nvim_buf_get_lines(popup.context().buf, 0, 1, false)[1]
+      assert.truthy(head:find("^誤字 · 警告"), head)
+      vim.cmd("AiPolish cancel")
+    end)
+
+    it("(e) opens no review on the automatic evaluation", function()
+      local b = open_buffer({ "今日わ良い天気です。" })
+      vim.cmd("AiPolish")
+      gemini_body = requests[#requests].body
+      answer_jev(0.9)
+      suggest("typo")
+      popup._actions.accept()
+      assert.same({ "今日は良い天気です。" }, lines(b))
+      assert.is_false(popup.is_open())
+      assert.is_true(#jev_requests > 0)
+      answer_jev(0)
+      assert.is_false(popup.is_open())
     end)
 
     it("holds punctuation fixes too", function()
@@ -631,7 +789,7 @@ describe("proofreading flow", function()
       gemini_body = requests[#requests].body
       answer_jev(0)
       suggest("punctuation")
-      assert.is_false(popup.is_open())
+      assert.is_nil(shown())
       assert.is_nil(session.get(b))
     end)
 
@@ -642,7 +800,7 @@ describe("proofreading flow", function()
         gemini_body = requests[#requests].body
         answer_jev(0)
         send('{"suggestions":[' .. fix("晴れます", "晴れます", "晴れるでしょう", "style"))
-        assert.is_false(popup.is_open())
+        assert.is_nil(shown())
         send(", " .. fix("今日わ", "わ", "は", category))
         assert.is_true(popup.is_open())
         assert.equals(2, #session.get(b).items)

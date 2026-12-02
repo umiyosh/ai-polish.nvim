@@ -100,12 +100,28 @@ describe("popup", function()
       end
     end)
 
-    it("says nothing of written style when Gemini wrote no rewrite", function()
+    -- Issue #51: S is offered whatever the check found, as Kotobae's button is.
+    it("still offers S but says nothing of written style when Gemini wrote no rewrite", function()
       config.setup({ locale = "ja" })
       local _, buf = setup_window({ "teh" }, 80)
       local lines = popup.render_lines(session.create(buf, { item("teh", 0, 0) }), 80)
       assert.falsy(lines[1]:find("書き言葉", 1, true))
-      assert.falsy(lines[#lines]:find("S ", 1, true))
+      assert.truthy(lines[#lines]:find("S written", 1, true))
+    end)
+
+    it("says there are no issues on a review with nothing to show, in the UI language", function()
+      for loc, head in pairs({
+        ja = "問題なし",
+        en = "no issues",
+        zh = "没有问题",
+        ["zh-Hant"] = "沒有問題",
+      }) do
+        config.setup({ locale = loc })
+        local _, buf = setup_window({ "fine" }, 80)
+        local lines = popup.render_lines(session.create(buf, {}), 80)
+        assert.truthy(lines[1]:find("^" .. head), loc .. ": " .. lines[1])
+        assert.equals("S written  q close", lines[#lines])
+      end
     end)
 
     it("shows the held rewrites with S and hides them again with S", function()
@@ -146,6 +162,15 @@ describe("popup", function()
       assert.truthy(popup_lines()[1]:find("書き言葉にするなら +1件", 1, true))
       vim.cmd("normal S")
       assert.equals("めっちゃ", popup.context().session:current().before)
+    end)
+
+    it("starts at the first rewrite when S is pressed on a review that showed none", function()
+      config.setup({ locale = "ja" })
+      local win, buf = setup_window({ "めっちゃ すごく" }, 80)
+      popup.open(session.create(buf, { rewrite("めっちゃ", 0, 0), rewrite("すごく", 0, 13) }), win)
+      vim.cmd("normal S")
+      assert.equals("めっちゃ", popup.context().session:current().before)
+      assert.truthy(popup_lines()[1]:find("1/2", 1, true), popup_lines()[1])
     end)
 
     it("uses the key set in keymaps.written", function()

@@ -79,17 +79,17 @@ The installation example above follows the default branch unless you configured 
 
 | Setting | Update behavior |
 | --- | --- |
-| `version = "^0.4.0"` | Recommended: receive 0.4.x releases, without moving to 0.5.0 |
+| `version = "^0.5.0"` | Recommended: receive 0.5.x releases, without moving to 0.6.0 |
 | `tag = "vX.Y.Z"` | Stay on exactly that version (pick one from Releases) |
 | `version = "*"` | Receive the latest release, including new minor/major versions; excludes prerelease tags |
 | `branch = "master", version = false` | Follow development commits instead of releases |
 
 Run `:Lazy update ai-polish.nvim` to update within the selected constraint. Commit your `lazy-lock.json` to reproduce installed revisions; `:Lazy restore` restores them. See lazy.nvim's [versioning](https://lazy.folke.io/spec/versioning) and [lockfile](https://lazy.folke.io/usage/lockfile) documentation.
 
-With [vim-plug](https://github.com/junegunn/vim-plug), add a tag in your existing `plug#begin()` / `plug#end()` block. A wildcard installs the newest matching tag, here the latest 0.4.x; `:PlugUpdate` moves to newer ones:
+With [vim-plug](https://github.com/junegunn/vim-plug), add a tag in your existing `plug#begin()` / `plug#end()` block. A wildcard installs the newest matching tag, here the latest 0.5.x; `:PlugUpdate` moves to newer ones:
 
 ```vim
-Plug 'umiyosh/ai-polish.nvim', { 'tag': 'v0.4.*' }
+Plug 'umiyosh/ai-polish.nvim', { 'tag': 'v0.5.*' }
 ```
 
 This plugin requires **Neovim 0.11+**, including when installed with vim-plug; Vim itself is not supported.
@@ -159,8 +159,10 @@ The popup takes focus. These keys work only inside it:
 | `X` | Reject all remaining suggestions |
 | `u` | Undo the last accept: restores the text and brings the suggestion back with the chosen candidate |
 | `<C-r>` | Redo the undone accept |
-| `S` | Show the rewrites into written style held back in this review (Japanese), and hide them again. Each new check starts with them hidden |
+| `S` | Show the rewrites into written style held back in this review (Japanese), with Jev's written-style underlines, and hide them again. Always offered, whatever the check found; with nothing to rewrite it says `nothing to rewrite into written style`. Each new check starts with them hidden |
 | `q` / `<Esc>` | Close. Suggestions stay; resume with `:AiPolish review` |
+
+Run from the popup, `:AiPolish` checks the text under review again and `:AiPolish review` reopens its review.
 
 You can keep editing while suggestions are pending. A suggestion whose text you changed is dropped rather than misapplied.
 
@@ -171,7 +173,7 @@ You can keep editing while suggestions are pending. A suggestion whose text you 
 | In progress | A non-focusable floating spinner in the editor's bottom-right corner (`⠋ AI Polish: proofreading 2/5 · 3 received…`), independent of scrolling and buffer decorations |
 | Suggestions arriving | Gemini's answer streams in. The first suggestion opens the popup right away; later ones join the list in text order, and the count shows `1/3…` until the answer ends. Accept and reject work meanwhile. If you handle every suggestion so far, the popup closes and reopens when the next one arrives |
 | Done | A notification with the count. Rewrites into written style held back are counted apart (`2 suggestion(s) · 3 written-style rewrite(s) held (S shows them)`). If the popup could not open (for example, you were in insert mode), you are told to run `:AiPolish review` |
-| Nothing found | `no issues found` |
+| Nothing found | The popup opens anyway, as Kotobae's does, with `no issues` in its header (`問題なし` in Japanese) and `S` at hand. Held rewrites are named there (`no issues · written style +2`). The notification `no issues found` comes too. A check that failed opens nothing |
 | Error suspected | Jev rated the text above 1 but marked nothing: `error suspected (unnaturalness 2) — Gemini is locating it`, and the spinner reads `error suspected · Gemini locating it…` until Gemini's first suggestion |
 | Error | `vim.notify` at ERROR level with the HTTP status, the API error message, or the safety block reason |
 | Partial failure | A WARN when some chunks fail or the answer stops partway; suggestions already received stay |
@@ -263,7 +265,7 @@ For Japanese the unnaturalness level follows [Kotobae](https://github.com/umiyos
 - **Cost:** an evaluation fails as a whole if any request fails, and a 3,000-character text takes roughly 30 more Jev requests than before.
 - **Accuracy:** on Kotobae's graded texts (fresh set) the level agreed with the gold at QWK 0.655, against 0.620 for the local check alone, and rated no correct text 3 or higher.
 
-Proofreading starts this evaluation alongside Gemini. When Jev rates the text 1, puts no early underline, and nothing has been shown yet, you are told `no issues found` right away. Gemini's suggestions are then held, except a typo or grammar fix: one ends the quiet and shows everything held with it, as Kotobae does. Run the same check again (for example your `:AiPolish` mapping) to show them, as Kotobae's C does; the notice names your key. `:AiPolish review` shows them too. If you edited the text in the meantime, the check runs anew. When Jev rates the text above 1 but puts no early underline, the check waits for Gemini and says why, once: Jev sensed an error it cannot point at, and Gemini is locating it (Kotobae's 文章に誤りの気配あり).
+Proofreading starts this evaluation alongside Gemini. When Jev rates the text 1, puts no early underline, and nothing has been shown yet, the popup opens on `no issues` right away and you are told `no issues found`. Gemini's suggestions are then held, except a typo or grammar fix: one ends the quiet and shows everything held with it, as Kotobae does. Rewrites into written style go into the review as they arrive, so `S` shows them meanwhile. Run the same check again (for example your `:AiPolish` mapping) to show the held suggestions, as Kotobae's C does; the notice names your key. `:AiPolish review` shows them too. If you edited the text in the meantime, the check runs anew. When Jev rates the text above 1 but puts no early underline, the check waits for Gemini and says why, once: Jev sensed an error it cannot point at, and Gemini is locating it (Kotobae's 文章に誤りの気配あり).
 
 ### Early underlines (Japanese)
 
