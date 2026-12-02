@@ -3,6 +3,16 @@ local http = require("ai-polish.http")
 local config = require("ai-polish.config")
 local prompt = require("ai-polish.prompt")
 
+---The fields of a suggestion, in order, in the answer form the system prompt shows Gemini.
+local function answer_fields(system)
+  local example = assert(system:match('{"suggestions":%[{(.-)}%]}'), "the prompt shows no answer form")
+  local fields = {}
+  for field in example:gmatch('"([%w_]+)":') do
+    fields[#fields + 1] = field
+  end
+  return fields
+end
+
 local function response(payload, extra)
   return vim.json.encode(vim.tbl_extend("force", {
     candidates = {
@@ -84,7 +94,8 @@ describe("gemini.proofread", function()
     vim.defer_fn = orig_defer
   end)
 
-  it("sends the key in a header and the schema in generationConfig", function()
+  -- A response schema keeps Gemini 3.8 from answering for 10-20 s (issue #53); JSON mode stays.
+  it("sends the key in a header and asks for JSON without a response schema", function()
     local seen
     http.post = function(req, cb)
       seen = req
@@ -101,7 +112,8 @@ describe("gemini.proofread", function()
     assert.is_nil(seen.url:find("test-key", 1, true))
     local body = vim.json.decode(seen.body)
     assert.equals("application/json", body.generationConfig.responseMimeType)
-    assert.is_table(body.generationConfig.responseJsonSchema)
+    assert.is_nil(body.generationConfig.responseJsonSchema)
+    assert.is_nil(body.generationConfig.responseSchema)
     assert.equals("low", body.generationConfig.thinkingConfig.thinkingLevel)
     assert.matches("markdown", body.systemInstruction.parts[1].text)
   end)
@@ -158,16 +170,14 @@ describe("numbered requests (Japanese)", function()
     end,
   })
 
-  it("sends the text with numbered units, numbering rules and a schema without context", function()
+  it("sends the text with numbered units, numbering rules and an answer form without context", function()
     local body = gemini.build_body(text, { split = split })
     local user = body.contents[1].parts[1].text
     assert.truthy(user:find("〔1〕訓練日程に〔2〕確認した。", 1, true))
     local system = body.systemInstruction.parts[1].text
     assert.truthy(system:find("`from`", 1, true))
     assert.falsy(system:find("context_before", 1, true))
-    local item = body.generationConfig.responseJsonSchema.properties.suggestions.items
-    assert.same({ "from", "to", "before", "after", "message", "category" }, item.required)
-    assert.is_nil(item.properties.context_before)
+    assert.same({ "from", "to", "before", "after", "message", "category" }, answer_fields(system))
   end)
 
   it("keeps the context form for text that is not split", function()
@@ -219,11 +229,11 @@ describe("numbered requests (Japanese)", function()
   end)
 end)
 
--- vim.json.encode writes a table's keys in an order that changes with each Neovim process, and
--- Gemini writes its answer in the order it is given: with the explanation before the text to
--- fix, the answer let 正読 (for 精読) pass (#23).
-describe("the order of a suggestion's fields", function()
-  local function item(language)
+-- Gemini writes its answer in the order it is shown: with the explanation before the text to
+-- fix, the answer let 正読 (for 精読) pass (#23). Without a response schema the system prompt is
+-- the only place that order is told (#53).
+describe("the answer form", function()
+  local function system(language)
     local text = "目視による正読に移行したい。"
     local split = language == "ja"
         and require("ai-polish.units").split(text, {
@@ -232,26 +242,90 @@ describe("the order of a suggestion's fields", function()
           end,
         })
       or nil
-    local body = gemini.build_body(text, { split = split, language = language })
-    return body.generationConfig.responseJsonSchema.properties.suggestions.items
+    return gemini.build_body(text, { split = split, language = language }).systemInstruction.parts[1].text
   end
 
-  it("is told to Gemini: the place, the text to fix, the fix, then why", function()
-    assert.same({ "from", "to", "before", "after", "message", "category" }, item("ja").propertyOrdering)
+  it("is shown to Gemini in order: the place, the text to fix, the fix, then why", function()
+    assert.same({ "from", "to", "before", "after", "message", "category" }, answer_fields(system("ja")))
     assert.same(
       { "before", "after", "context_before", "context_after", "message", "category" },
-      item("en").propertyOrdering
+      answer_fields(system("en"))
     )
   end)
 
-  it("names every field", function()
+  it("names the categories Gemini may answer with, written style for numbered Japanese only", function()
     for _, language in ipairs({ "ja", "en" }) do
-      local ordered = vim.deepcopy(item(language).propertyOrdering)
-      table.sort(ordered)
-      local fields = vim.tbl_keys(item(language).properties)
-      table.sort(fields)
-      assert.same(fields, ordered)
+      for _, category in ipairs(prompt.categories) do
+        assert.truthy(system(language):find(('"%s"'):format(category), 1, true), language .. " " .. category)
+      end
     end
+    assert.truthy(system("ja"):find('"spoken"', 1, true))
+    assert.falsy(system("en"):find("spoken", 1, true))
+  end)
+end)
+
+describe("gemini.proofread_stream", function()
+  local orig_stream, orig_defer = http.stream, vim.defer_fn
+  before_each(function()
+    config.setup({ api_key = "test-key" })
+    vim.defer_fn = function(fn)
+      fn()
+      return { stop = function() end }
+    end
+  end)
+  after_each(function()
+    http.stream, vim.defer_fn = orig_stream, orig_defer
+  end)
+
+  ---Stream `answer` as Gemini's whole text and collect what the client hands over.
+  local function run(answer)
+    http.stream = function(_, on_data, cb)
+      local candidate = { content = { parts = { { text = answer } } }, finishReason = "STOP" }
+      on_data("data: " .. vim.json.encode({ candidates = { candidate } }) .. "\n\n")
+      cb({ status = 200, body = "" })
+      return { cancel = function() end }
+    end
+    local got, done = {}, nil
+    gemini.proofread_stream("teh text", {}, function(sugs)
+      vim.list_extend(got, sugs)
+    end, function(err, _, unreadable)
+      done = { err = err, unreadable = unreadable }
+    end)
+    return got, assert(done, "the stream did not end")
+  end
+
+  local GOOD = [[{"before":"teh","after":["the"],"context_before":"","context_after":" text",]]
+    .. [["message":"m","category":"typo"}]]
+
+  it("drops each suggestion missing the text to fix or its fix, and counts them", function()
+    local got, done = run(
+      ([[{"suggestions":[%s,%s,%s,%s,%s]}]]):format(
+        GOOD,
+        [[{"after":["x"],"message":"m","category":"typo"}]],
+        [[{"before":"text","message":"m","category":"typo"}]],
+        [[{"before":"text","after":3,"message":"m","category":"typo"}]],
+        [[{"before":7,"after":["x"],"message":"m","category":"typo"}]]
+      )
+    )
+    assert.is_nil(done.err)
+    assert.same(
+      { "teh" },
+      vim.tbl_map(function(s)
+        return s.before
+      end, got)
+    )
+    assert.equals(4, done.unreadable)
+  end)
+
+  it("does not count a fix that changes nothing as unreadable", function()
+    local _, done = run(([[{"suggestions":[%s,%s]}]]):format(GOOD, [[{"before":"text","after":["text"]}]]))
+    assert.equals(0, done.unreadable)
+  end)
+
+  it("fails an answer that is not in the asked form instead of finding no issues", function()
+    local got, done = run("[" .. GOOD .. "]")
+    assert.same({}, got)
+    assert.matches("could not parse", done.err)
   end)
 end)
 
@@ -292,11 +366,6 @@ describe("Japanese prompt rules", function()
     }) do
       assert.truthy(s:find(rule, 1, true), rule)
     end
-    local function enum(schema)
-      return schema.properties.suggestions.items.properties.category.enum
-    end
-    assert.truthy(vim.tbl_contains(enum(prompt.numbered_schema), "spoken"))
-    assert.falsy(vim.tbl_contains(enum(prompt.schema), "spoken"))
     assert.falsy(system({ language = "en" }):find("spoken", 1, true))
   end)
 
@@ -347,10 +416,8 @@ describe("severity from category", function()
   end)
 
   it("no longer asks Gemini for a severity", function()
-    for _, schema in ipairs({ prompt.schema, prompt.numbered_schema }) do
-      local item = schema.properties.suggestions.items
-      assert.is_nil(item.properties.severity)
-      assert.falsy(vim.tbl_contains(item.required, "severity"))
+    for _, ctx in ipairs({ {}, { language = "ja" } }) do
+      assert.falsy(gemini.build_body("text", ctx).systemInstruction.parts[1].text:find("severity", 1, true))
     end
   end)
 end)

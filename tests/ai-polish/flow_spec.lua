@@ -197,6 +197,31 @@ describe("proofreading flow", function()
     assert.matches("no issues found", last_message())
   end)
 
+  -- Issue #53: without a response schema a suggestion can come back without its fix; it is left
+  -- out of the review and the closing message says how many.
+  it("reviews what it can read and counts the suggestions it could not", function()
+    local b = open_buffer({ "今日わ良い天気です。明日わ雨です。" })
+    reply = function(req)
+      local broken = nsug(req, "明日わ", "わ", "は")
+      broken.after = nil
+      return gemini_reply({ nsug(req, "今日わ", "わ", "は"), broken })
+    end
+    vim.cmd("AiPolish")
+    wait_idle()
+    assert.equals("AI Polish: 1", polish.status(b))
+    assert.truthy(last_message():find("1 suggestion(s) (1 unreadable ignored)", 1, true), last_message())
+  end)
+
+  it("says no issues were found and how many suggestions it could not read", function()
+    open_buffer({ "完璧な文章。" })
+    reply = function()
+      return gemini_reply({ { before = "完璧", message = "m", category = "typo" } })
+    end
+    vim.cmd("AiPolish")
+    wait_idle()
+    assert.truthy(last_message():find("no issues found (1 unreadable ignored)", 1, true), last_message())
+  end)
+
   -- Issue #16: the writer's register stands by default; rewrites into written style wait for S.
   describe("rewrites into written style", function()
     local function rewrite(req, near, before, after)
