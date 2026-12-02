@@ -267,17 +267,10 @@ local report, spent, next_i, running = {}, 0, 1, 0
 local concurrency = tonumber(option("--concurrency", "4"))
 local max_usd = tonumber(option("--max-usd", "inf"))
 -- The plugin's own request, watched on the wire for the first bytes and the whole answer. A
--- request is sent as soon as proofread_stream is called, and a retry sends the same body.
-local real_stream, watched, sending = http.stream, {}, nil
-http.stream = function(req, on_data, cb)
-  watched[req.body] = watched[req.body] or sending
-  local w = watched[req.body]
-  return real_stream(req, function(bytes)
-    w.first_byte = w.first_byte or w.since()
-    w.body[#w.body + 1] = bytes
-    on_data(bytes)
-  end, cb)
-end
+-- request is sent as soon as proofread_stream is called.
+local here = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h")
+local watch = dofile(here .. "/probe-watch.lua").new(http.stream)
+http.stream = watch.stream
 local function pump()
   while running < concurrency and next_i <= #cases and spent < max_usd do
     local c = cases[next_i]
@@ -290,7 +283,7 @@ local function pump()
       return (vim.uv.hrtime() - t0) / 1e9
     end
     local w = { body = {}, since = since }
-    sending = w
+    watch.expect(w)
     gemini.proofread_stream(chunk.text, { filetype = "markdown", language = "ja", split = split }, function(sugs)
       row.first = row.first or since()
       vim.list_extend(got, sugs)
