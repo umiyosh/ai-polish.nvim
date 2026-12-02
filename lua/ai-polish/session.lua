@@ -213,7 +213,8 @@ function Session:toggle_written()
   end
   self.index = current and index_of(self.items, current)
   if not self.index then
-    self.index = math.max(#self.items, 1)
+    -- With nothing shown before ("no issues", issue #51), the review starts at the first one.
+    self.index = current and math.max(#self.items, 1) or 1
     local at = current and self:pos(current)
     for i, it in ipairs(self.items) do
       if at and not earlier(self:pos(it), at) then
