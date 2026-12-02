@@ -88,6 +88,18 @@ local SAMPLE = {
   category = '"..."',
 }
 
+-- Without the schema, correct texts drew preference fixes (余裕を持って→余裕をもって) and a rewrite
+-- turned 大丈夫です ("that is enough") into a request (#53 review). Kotobae's answer form shows the
+-- empty answer and kept false alarms at 0, so the form ends by repeating what not to report. The
+-- examples differ from the probe's texts so a re-run still measures the rule.
+local NOT_REPORTED = "- Do not report a change between equally correct forms: a notation preference "
+  .. "(出来る/できる) or another particle where the written one is correct."
+local NOT_REPORTED_JA = "- 話し言葉として正しい文は、誤りとして指摘しないでください"
+  .. '（書き言葉に整える提案だけを "spoken" で出します）。\n'
+  .. "- 書き言葉への書き換えでも、元の意味（依頼か、許可か、それで十分だという判断か）を変えないでください"
+  .. "（例: 「見ていただければ大丈夫です」は「見ていただければ問題ありません」とし、"
+  .. "「ご覧いただければ幸いです」のような依頼の形にしない）。"
+
 ---The answer form, with the categories allowed. Only Japanese is numbered, so only it may answer
 ---with rewrites into written style.
 ---@param numbered boolean
@@ -101,6 +113,7 @@ local function answer_form(numbered)
     "",
     "Answer with one JSON object in exactly this form, and nothing else:",
     ('{"suggestions":[{%s}]}'):format(table.concat(sample, ",")),
+    'If there is nothing to fix, answer exactly {"suggestions":[]}.',
     ("- Write all %d fields of every suggestion, in exactly this order: %s."):format(
       #fields,
       table.concat(fields, ", ")
@@ -114,6 +127,8 @@ local function answer_form(numbered)
       end, categories),
       ", "
     ) .. ".",
+    NOT_REPORTED,
+    numbered and NOT_REPORTED_JA or nil,
   }, "\n")
 end
 
