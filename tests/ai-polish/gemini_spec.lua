@@ -23,27 +23,30 @@ end
 
 describe("gemini.parse_response", function()
   it("returns normalized suggestions", function()
+    local function item(before, after, category)
+      return {
+        before = before,
+        after = after,
+        context_before = "",
+        context_after = "",
+        message = "m",
+        category = category or "typo",
+      }
+    end
     local body = response({
       suggestions = {
-        {
-          before = "誤字",
-          after = { "誤字", "正字", "正字" },
-          context_before = "",
-          context_after = "",
-          message = "m",
-          category = "typo",
-          severity = "warning",
-        },
-        { before = "", after = { "x" } }, -- empty before: dropped
-        { before = "a", after = { "a" } }, -- no-op: dropped
-        { before = "b", after = { "c" }, category = "bogus" },
+        item("誤字", { "誤字", "正字", "正字" }),
+        item("", { "x" }), -- empty before: dropped
+        item("a", { "a" }), -- no-op: dropped
+        item("b", { "c" }, "bogus"), -- not one of the categories: dropped
+        item("d", { "e" }, "clarity"),
       },
     })
     local out, err = gemini.parse_response(body)
     assert.is_nil(err)
     assert.equals(2, #out)
     assert.same({ "正字" }, out[1].after) -- identity and duplicates removed
-    assert.equals("style", out[2].category) -- unknown category falls back
+    assert.equals("clarity", out[2].category)
     assert.equals("suggestion", out[2].severity)
   end)
 
@@ -317,8 +320,70 @@ describe("gemini.proofread_stream", function()
     assert.equals(4, done.unreadable)
   end)
 
+  -- What the response schema enforced before #53, now checked when the answer is read.
+  it("keeps only suggestions the response schema would have allowed", function()
+    local function with(changes)
+      local s = vim.json.decode(GOOD)
+      for k, v in pairs(changes) do
+        s[k] = v ~= vim.NIL and v or nil
+      end
+      return vim.json.encode(s)
+    end
+    local bad = {
+      with({ category = "misconversion" }), -- not one of the categories
+      with({ category = "spoken" }), -- written style is asked of numbered Japanese only
+      with({ category = vim.NIL }),
+      with({ message = vim.NIL }),
+      with({ context_before = vim.NIL }),
+      with({ after = "the" }), -- a string, not an array
+      with({ after = {} }),
+    }
+    local got, done = run(([[{"suggestions":[%s,%s]}]]):format(GOOD, table.concat(bad, ",")))
+    assert.is_nil(done.err)
+    assert.equals(1, #got)
+    assert.equals(#bad, done.unreadable)
+  end)
+
+  it("keeps the first three candidates of a longer list", function()
+    local got = run(([[{"suggestions":[%s]}]]):format(GOOD:gsub('%["the"%]', '["the","thee","then","them"]')))
+    assert.same({ "the", "thee", "then" }, got[1].after)
+  end)
+
+  it("asks numbered requests for integer phrase numbers", function()
+    local units = require("ai-polish.units")
+    local text = "訓練日程に確認した。"
+    local split = units.split(text, {
+      parse = function()
+        return { "訓練日程に", "確認した。" }
+      end,
+    })
+    local function numbered(from)
+      return ([[{"from":%s,"to":2,"before":"日程に確認","after":["日程を確認"],"message":"m","category":"grammar"}]]):format(
+        from
+      )
+    end
+    local spoken =
+      [[{"from":2,"to":2,"before":"確認した","after":["確認いたした"],"message":"m","category":"spoken"}]]
+    http.stream = function(_, on_data, cb)
+      local answer = ([[{"suggestions":[%s,%s,%s,%s]}]]):format(numbered(1), numbered(1.5), numbered('"1"'), spoken)
+      local candidate = { content = { parts = { { text = answer } } }, finishReason = "STOP" }
+      on_data("data: " .. vim.json.encode({ candidates = { candidate } }) .. "\n\n")
+      cb({ status = 200, body = "" })
+      return { cancel = function() end }
+    end
+    local got, unreadable = {}, nil
+    gemini.proofread_stream(text, { split = split, language = "ja" }, function(sugs)
+      vim.list_extend(got, sugs)
+    end, function(_, _, n)
+      unreadable = n
+    end)
+    assert.same({ "grammar", "spoken" }, { got[1].category, got[2].category })
+    assert.equals(2, unreadable)
+  end)
+
   it("does not count a fix that changes nothing as unreadable", function()
-    local _, done = run(([[{"suggestions":[%s,%s]}]]):format(GOOD, [[{"before":"text","after":["text"]}]]))
+    local same = GOOD:gsub('"teh"', '"the"')
+    local _, done = run(([[{"suggestions":[%s,%s]}]]):format(GOOD, same))
     assert.equals(0, done.unreadable)
   end)
 
@@ -402,15 +467,17 @@ describe("severity from category", function()
     for _, c in ipairs({ "style", "clarity", "consistency" }) do
       assert.equals("suggestion", parsed(c, "critical"), c)
     end
-    assert.equals("suggestion", parsed("bogus"))
   end)
 
   it("keeps a rewrite into written style as spoken, a suggestion", function()
-    local s = gemini.parse_response(response({
-      suggestions = {
-        { before = "a", after = { "b" }, context_before = "", context_after = "", message = "m", category = "spoken" },
-      },
-    }))[1]
+    local s = gemini.parse_response(
+      response({
+        suggestions = {
+          { from = 1, to = 1, before = "a", after = { "b" }, message = "m", category = "spoken" },
+        },
+      }),
+      true
+    )[1]
     assert.equals("spoken", s.category)
     assert.equals("suggestion", s.severity)
   end)
