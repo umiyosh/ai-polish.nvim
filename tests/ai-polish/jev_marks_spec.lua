@@ -188,6 +188,51 @@ describe("jev_marks", function()
       answer(1, { e0001 = 0.9 })
       assert.is_false(called)
     end)
+
+    it("sends each request to Jev with the key, as the bodies built for the text", function()
+      local text = string.rep("あい。", 80)
+      marks.ask(text, "key", { in_flight = 16, max_requests = 20, threshold = 0.55 }, function() end, function() end)
+      local bodies = marks.bodies(text, units.split(text), "errors")
+      assert.equals(2, #posted)
+      for i, p in ipairs(posted) do
+        assert.equals(marks.endpoint, p.req.url)
+        assert.same({ Authorization = "Bearer key", ["Content-Type"] = "application/json" }, p.req.headers)
+        assert.equals(vim.json.encode(bodies[i]), p.req.body)
+        assert.equals(5000, p.req.timeout_ms)
+      end
+    end)
+
+    it("gives up a request Jev is busy for twice, and ends once every request is answered", function()
+      local text = string.rep("あい。", 80)
+      local found, ended = 0, 0
+      local opts = { in_flight = 2, max_requests = 20, threshold = 0.55, retry_ms = 0 }
+      marks.ask(text, "key", opts, function()
+        found = found + 1
+      end, function()
+        ended = ended + 1
+      end)
+      posted[1].cb({ status = 529, body = "" })
+      vim.wait(100, function()
+        return #posted == 3
+      end)
+      posted[3].cb({ status = 529, body = "" })
+      assert.equals(3, #posted)
+      assert.equals(0, ended)
+      answer(2, { e0041 = 0.9 })
+      assert.same({ 1, 1 }, { found, ended })
+      -- Nothing is reported after the end, whatever still comes in.
+      answer(2, { e0041 = 0.9 })
+      assert.same({ 1, 1 }, { found, ended })
+    end)
+
+    it("ends at once for a text with nothing to ask about", function()
+      local totals
+      marks.ask("", "key", { in_flight = 2, max_requests = 20, threshold = 0.55 }, function() end, function(t)
+        totals = t
+      end)
+      assert.same({ errors = 0 }, totals)
+      assert.equals(0, #posted)
+    end)
   end)
 
   describe("every (for the level)", function()
@@ -246,6 +291,107 @@ describe("jev_marks", function()
       assert.is_nil(got)
       assert.equals("service_error", err)
       assert.is_true(posted[2].cancelled)
+    end)
+
+    ---Ask for the level of 120 bunsetsu (three requests) and count the answers to the caller.
+    local function level(opts)
+      local text = string.rep("あい。", 120)
+      local out = { n = 0 }
+      out.job = marks.every(text, split(text), "key", "errors", function(m, e)
+        out.marks, out.err, out.n = m, e, out.n + 1
+      end, opts)
+      return out, text
+    end
+
+    it("sends each request to Jev with the key, as the bodies built for the text", function()
+      local _, text = level()
+      local bodies = marks.bodies(text, split(text), "errors")
+      assert.equals(3, #posted)
+      for i, p in ipairs(posted) do
+        assert.equals(marks.endpoint, p.req.url)
+        assert.same({ Authorization = "Bearer key", ["Content-Type"] = "application/json" }, p.req.headers)
+        assert.equals(vim.json.encode(bodies[i]), p.req.body)
+        assert.equals(20000, p.req.timeout_ms)
+      end
+      posted = {}
+      level({ timeout_ms = 500 })
+      assert.equals(500, posted[1].req.timeout_ms)
+    end)
+
+    it("keeps a bounded number of requests in flight", function()
+      local out = level({ in_flight = 2 })
+      assert.equals(2, #posted)
+      answer(1, {})
+      assert.equals(3, #posted)
+      answer(3, { e0081 = 0.9 })
+      assert.equals(0, out.n)
+      answer(2, { e0041 = 0.9 })
+      assert.equals(1, out.n)
+      assert.same({ { from = 360, to = 369 }, { from = 720, to = 729 } }, out.marks)
+    end)
+
+    it("asks once more when Jev is busy, and fails as busy the second time", function()
+      for _, status in ipairs({ 429, 529 }) do
+        posted = {}
+        local out = level({ retry_ms = 0 })
+        posted[2].cb({ status = status, body = "" })
+        vim.wait(100, function()
+          return #posted == 4
+        end)
+        assert.equals(posted[2].req.body, posted[4].req.body)
+        assert.equals(0, out.n)
+        posted[4].cb({ status = status, body = "" })
+        assert.same({ 1, "busy" }, { out.n, out.err })
+        assert.is_true(posted[1].cancelled and posted[3].cancelled)
+        -- A failed level reports once, whatever still comes in.
+        answer(1, {})
+        assert.equals(1, out.n)
+      end
+    end)
+
+    it("names why a request failed", function()
+      for code, res in pairs({
+        bad_key = { status = 401, body = "" },
+        invalid_request = { status = 422, body = "" },
+        service_error = { status = 503, body = "" },
+        transport = { status = 0, body = "", err = "curl: (7) could not connect" },
+        invalid_response = { status = 200, body = "<html>" },
+      }) do
+        posted = {}
+        local out = level()
+        posted[1].cb(res)
+        assert.same({ 1, code }, { out.n, out.err }, code)
+        assert.is_nil(out.marks)
+      end
+      posted = {}
+      local out = level()
+      posted[1].cb({ status = 403, body = "" })
+      assert.equals("bad_key", out.err)
+      posted = {}
+      out = level()
+      posted[1].cb({ status = 200, body = vim.json.encode({ answers = "none" }) })
+      assert.equals("invalid_response", out.err)
+    end)
+
+    it("cancels requests in flight and reports nothing afterwards", function()
+      local out = level()
+      out.job.cancel()
+      assert.is_true(posted[1].cancelled and posted[2].cancelled and posted[3].cancelled)
+      answer(1, { e0001 = 0.9 })
+      assert.equals(0, out.n)
+    end)
+
+    it("reports no marks, later, for a text with nothing to ask about", function()
+      local got
+      marks.every("", split(""), "key", "errors", function(m)
+        got = m
+      end)
+      assert.is_nil(got)
+      vim.wait(100, function()
+        return got ~= nil
+      end)
+      assert.same({}, got)
+      assert.equals(0, #posted)
     end)
   end)
 end)

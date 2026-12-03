@@ -147,6 +147,63 @@ describe("gemini.proofread", function()
     assert.equals(1, calls)
   end)
 
+  it("does not retry a timeout", function()
+    local calls = 0
+    http.post = function(_, cb)
+      calls = calls + 1
+      cb({ status = 0, body = "", err = "request timed out" })
+      return { cancel = function() end }
+    end
+    local err
+    gemini.proofread("text", {}, function(_, e)
+      err = e
+    end)
+    assert.equals(1, calls)
+    assert.equals("request timed out", err)
+  end)
+
+  it("sends the question to the model's endpoint with the configured timeout", function()
+    local seen
+    http.post = function(req, cb)
+      seen = req
+      cb({ status = 200, body = response({ suggestions = {} }) })
+      return { cancel = function() end }
+    end
+    gemini.proofread("text", { filetype = "markdown" }, function() end)
+    local opts = config.options
+    assert.equals(("%s/models/%s:generateContent"):format(opts.endpoint, opts.model), seen.url)
+    assert.same({ ["Content-Type"] = "application/json", ["x-goog-api-key"] = "test-key" }, seen.headers)
+    assert.equals(vim.json.encode(gemini.build_body("text", { filetype = "markdown" })), seen.body)
+    assert.equals(opts.timeout_ms, seen.timeout_ms)
+  end)
+
+  it("stops the request and a waiting retry when cancelled", function()
+    local waiting, stopped, cancelled, calls, answered = nil, false, 0, 0, false
+    vim.defer_fn = function(fn)
+      waiting = fn
+      return {
+        stop = function()
+          stopped = true
+        end,
+      }
+    end
+    http.post = function(_, cb)
+      calls = calls + 1
+      cb({ status = 503, body = "" })
+      return {
+        cancel = function()
+          cancelled = cancelled + 1
+        end,
+      }
+    end
+    local handle = gemini.proofread("text", {}, function()
+      answered = true
+    end)
+    handle.cancel()
+    waiting()
+    assert.same({ 1, 1, true, false }, { calls, cancelled, stopped, answered })
+  end)
+
   it("fails fast without an API key", function()
     local env = vim.env.GEMINI_API_KEY
     local genv = vim.env.GOOGLE_API_KEY
@@ -407,6 +464,114 @@ describe("gemini.proofread_stream", function()
     local got, done = run("[" .. GOOD .. "]")
     assert.same({}, got)
     assert.matches("could not parse", done.err)
+  end)
+
+  ---Answer every request with `res`, after streaming `data` if given, and count the requests.
+  local function respond(res, data)
+    local calls = { n = 0, cancelled = 0 }
+    http.stream = function(req, on_data, cb)
+      calls.n, calls.req = calls.n + 1, req
+      if data then
+        on_data(data)
+      end
+      cb(res)
+      return {
+        cancel = function()
+          calls.cancelled = calls.cancelled + 1
+        end,
+      }
+    end
+    return calls
+  end
+
+  ---@return table[] suggestions handed over, { err: string|nil, n: integer } how and how often it ended, table handle
+  local function ask()
+    local got, done = {}, { n = 0 }
+    local handle = gemini.proofread_stream("teh text", { filetype = "markdown" }, function(sugs)
+      vim.list_extend(got, sugs)
+    end, function(err)
+      done.err, done.n = err, done.n + 1
+    end)
+    return got, done, handle
+  end
+
+  local ANSWERED = "data: "
+    .. vim.json.encode({
+      candidates = {
+        { content = { parts = { { text = ([[{"suggestions":[%s]}]]):format(GOOD) } } }, finishReason = "STOP" },
+      },
+    })
+    .. "\n\n"
+
+  it("asks the streaming endpoint the question the one-shot request asks", function()
+    local calls = respond({ status = 200, body = "" }, ANSWERED)
+    ask()
+    local opts = config.options
+    assert.equals(("%s/models/%s:streamGenerateContent?alt=sse"):format(opts.endpoint, opts.model), calls.req.url)
+    assert.same({ ["Content-Type"] = "application/json", ["x-goog-api-key"] = "test-key" }, calls.req.headers)
+    assert.equals(vim.json.encode(gemini.build_body("teh text", { filetype = "markdown" })), calls.req.body)
+    assert.equals(opts.timeout_ms, calls.req.timeout_ms)
+  end)
+
+  it("retries 429/5xx and requests that never completed, waiting longer each time, then gives up", function()
+    local delays = {}
+    vim.defer_fn = function(fn, ms)
+      delays[#delays + 1] = ms
+      fn()
+      return { stop = function() end }
+    end
+    for _, res in ipairs({
+      { status = 503, body = "" },
+      { status = 429, body = "" },
+      { status = 0, body = "", err = "x" },
+    }) do
+      delays = {}
+      local calls = respond(res)
+      local got, done = ask()
+      assert.equals(3, calls.n)
+      assert.same({ 1000, 2000 }, delays)
+      assert.same({}, got)
+      assert.equals(1, done.n)
+      assert.equals(gemini.http_error(res), done.err)
+    end
+  end)
+
+  it("does not retry client errors or a timeout", function()
+    for _, res in ipairs({ { status = 400, body = "" }, { status = 0, body = "", err = "request timed out" } }) do
+      local calls = respond(res)
+      local _, done = ask()
+      assert.equals(1, calls.n)
+      assert.equals(gemini.http_error(res), done.err)
+    end
+  end)
+
+  it("does not ask again once a suggestion was handed over", function()
+    local calls = respond({ status = 503, body = "" }, ANSWERED)
+    local got, done = ask()
+    assert.equals(1, calls.n)
+    assert.equals(1, #got)
+    assert.equals(1, done.n)
+    assert.matches("HTTP 503", done.err)
+  end)
+
+  it("stops the request and a waiting retry when cancelled", function()
+    local waiting, stopped
+    vim.defer_fn = function(fn)
+      waiting = fn
+      return {
+        stop = function()
+          stopped = true
+        end,
+      }
+    end
+    local calls = respond({ status = 503, body = "" })
+    local _, done, handle = ask()
+    handle.cancel()
+    waiting()
+    assert.equals(1, calls.n)
+    assert.equals(1, calls.cancelled)
+    assert.is_true(stopped)
+    assert.equals(0, done.n)
   end)
 end)
 
