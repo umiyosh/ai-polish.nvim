@@ -93,6 +93,28 @@ function M._guard(est)
   return "send"
 end
 
+---The chunks of `content` to send, or nil when the guard refuses it or the user declines.
+local function chunks_to_send(content)
+  local chunks = text.chunk(content, config.options.chunk.max_chars)
+  local model = config.options.model
+  local est = text.estimate(chunks, config.pricing(model))
+  local verdict = M._guard(est)
+  if verdict == "refuse" then
+    notify(
+      ("text too large (%d chars > guard.max_chars %d); select a smaller range"):format(
+        est.chars,
+        config.options.guard.max_chars
+      ),
+      vim.log.levels.ERROR
+    )
+    return nil
+  elseif verdict == "confirm" and not M._confirm(guard_message(est, model)) then
+    notify("cancelled")
+    return nil
+  end
+  return chunks
+end
+
 ---Run `chunks` through Gemini with bounded concurrency, handing over each chunk's suggestions
 ---as Gemini writes them (`on_arrive(i, suggestions)`).
 local function run_chunks(chunks, ctx, on_arrive, on_progress, on_done)
@@ -141,6 +163,12 @@ local function run_chunks(chunks, ctx, on_arrive, on_progress, on_done)
   end
 end
 
+---Lines `first` to `last` (0-based) as a 0-based end-exclusive range.
+local function whole_lines(bufnr, first, last)
+  local line = vim.api.nvim_buf_get_lines(bufnr, last, last + 1, false)[1] or ""
+  return { first, 0, last, #line }
+end
+
 ---Region text currently covered by the region extmark, or nil when it is gone.
 local function region_text(bufnr, mark)
   local m = vim.api.nvim_buf_get_extmark_by_id(bufnr, region_ns, mark, { details = true })
@@ -160,6 +188,24 @@ local function clear_marks(bufnr, req)
   -- Marks a later check started (an explicit evaluation) are not this check's to clear.
   if req.marks and tentative.get(bufnr) == req.marks then
     tentative.clear(bufnr)
+  end
+end
+
+---Let go of what a check keeps in the buffer: its region and the places of its chunks.
+local function release(bufnr, req)
+  pcall(vim.api.nvim_buf_del_extmark, bufnr, region_ns, req.mark)
+  req.arrivals:clear()
+end
+
+---End a check: nothing more arrives, and a review it opened stops waiting.
+local function settle(bufnr, req)
+  req.done = true
+  release(bufnr, req)
+  clear_marks(bufnr, req)
+  local s = req.session
+  if s then
+    s.streaming, s.waiting = nil, nil
+    popup.update(s)
   end
 end
 
@@ -337,15 +383,8 @@ local function finish(bufnr, req, errors)
   end
   -- A check with nothing to show still answers in the review (issue #51), but not one that failed.
   local summary = not req.opened and #errors == 0 and review_of(bufnr, req)
-  req.done = true
-  pcall(vim.api.nvim_buf_del_extmark, bufnr, region_ns, req.mark)
-  req.arrivals:clear()
-  clear_marks(bufnr, req)
-  local s, received = req.session, req.received
-  if s then
-    s.streaming, s.waiting = nil, nil
-    popup.update(s)
-  end
+  settle(bufnr, req)
+  local received = req.received
   if summary then
     open_review(bufnr, req, summary)
   end
@@ -372,8 +411,7 @@ local function drop_quiet(bufnr)
   local req = quiet[bufnr]
   if req then
     quiet[bufnr] = nil
-    req.arrivals:clear()
-    pcall(vim.api.nvim_buf_del_extmark, bufnr, region_ns, req.mark)
+    release(bufnr, req)
   end
 end
 
@@ -416,12 +454,7 @@ function M.proofread(opts)
   opts = opts or {}
   local bufnr = opts.bufnr or vim.api.nvim_get_current_buf()
   bufnr = under_review(bufnr)
-  local r = opts.range
-  if not r then
-    local last = vim.api.nvim_buf_line_count(bufnr) - 1
-    local last_line = vim.api.nvim_buf_get_lines(bufnr, last, last + 1, false)[1] or ""
-    r = { 0, 0, last, #last_line }
-  end
+  local r = opts.range or whole_lines(bufnr, 0, vim.api.nvim_buf_line_count(bufnr) - 1)
   local content = table.concat(vim.api.nvim_buf_get_text(bufnr, r[1], r[2], r[3], r[4], {}), "\n")
   -- Checking a text Jev found fine again shows what Gemini wrote instead of asking again, as
   -- Kotobae's C does; an edited text is checked anew.
@@ -440,20 +473,9 @@ function M.proofread(opts)
     return notify(key_err, vim.log.levels.ERROR)
   end
 
-  local chunks = text.chunk(content, config.options.chunk.max_chars)
-  local model = config.options.model
-  local est = text.estimate(chunks, config.pricing(model))
-  local verdict = M._guard(est)
-  if verdict == "refuse" then
-    return notify(
-      ("text too large (%d chars > guard.max_chars %d); select a smaller range"):format(
-        est.chars,
-        config.options.guard.max_chars
-      ),
-      vim.log.levels.ERROR
-    )
-  elseif verdict == "confirm" and not M._confirm(guard_message(est, model)) then
-    return notify("cancelled")
+  local chunks = chunks_to_send(content)
+  if not chunks then
+    return
   end
 
   session.clear(bufnr)
@@ -536,19 +558,12 @@ function M.proofread(opts)
 
   function job.cancel()
     cancel()
-    req.done = true
     if quiet[bufnr] == req then
       quiet[bufnr] = nil
     end
-    req.arrivals:clear()
-    clear_marks(bufnr, req)
-    if req.session then
-      req.session.streaming, req.session.waiting = nil, nil
-      popup.update(req.session)
-    end
+    settle(bufnr, req)
     req.spinner.stop()
     jobs[bufnr] = nil
-    pcall(vim.api.nvim_buf_del_extmark, bufnr, region_ns, req.mark)
   end
 end
 
@@ -567,10 +582,10 @@ end
 ---Convert marks to a 0-based end-exclusive range. Line-wise and block-wise selections
 ---cover whole lines. Exposed for tests.
 function M._selection_range(bufnr, mode, s, e)
-  local end_line = vim.api.nvim_buf_get_lines(bufnr, e[1] - 1, e[1], false)[1] or ""
   if mode ~= "v" then
-    return { s[1] - 1, 0, e[1] - 1, #end_line }
+    return whole_lines(bufnr, s[1] - 1, e[1] - 1)
   end
+  local end_line = vim.api.nvim_buf_get_lines(bufnr, e[1] - 1, e[1], false)[1] or ""
   local end_col
   if e[2] >= #end_line then
     end_col = #end_line
@@ -582,8 +597,7 @@ function M._selection_range(bufnr, mode, s, e)
 end
 
 function M.proofread_lines(bufnr, line1, line2)
-  local last = vim.api.nvim_buf_get_lines(bufnr, line2 - 1, line2, false)[1] or ""
-  M.proofread({ bufnr = bufnr, range = { line1 - 1, 0, line2 - 1, #last } })
+  M.proofread({ bufnr = bufnr, range = whole_lines(bufnr, line1 - 1, line2 - 1) })
 end
 
 function M.cancel(bufnr)
@@ -615,8 +629,8 @@ end
 function M.clear(bufnr)
   local evaluation = package.loaded["ai-polish.evaluation"]
   bufnr = bufnr or (evaluation and evaluation.source()) or vim.api.nvim_get_current_buf()
-  if package.loaded["ai-polish.evaluation"] then
-    require("ai-polish.evaluation").clear(bufnr)
+  if evaluation then
+    evaluation.clear(bufnr)
   end
   popup.close()
   session.clear(bufnr)
