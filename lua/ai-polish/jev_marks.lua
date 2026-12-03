@@ -130,6 +130,66 @@ function M.picks(split, answers, threshold, measure)
   return picked
 end
 
+---Post `bodies` to Jev, at most `o.in_flight` at a time, asking once more when the service is
+---busy. `read(i, res)` takes each answer; a failure it returns cancels the rest and ends with it.
+---@param o { in_flight: integer, timeout_ms: integer, retry_ms?: integer }
+---@param read fun(i: integer, res: AiPolishHttpResponse): string|nil
+---@param done fun(failure: string|nil) once every body is answered, or with what `read` returned
+---@return fun() cancel
+local function post_all(bodies, api_key, o, read, done)
+  local handles, next_i, finished, stopped = {}, 1, 0, false
+  local pump
+
+  local function cancel()
+    stopped = true
+    for _, h in pairs(handles) do
+      h.cancel()
+    end
+  end
+
+  local function send(i, retried)
+    handles[i] = http.post({
+      url = M.endpoint,
+      headers = { Authorization = "Bearer " .. api_key, ["Content-Type"] = "application/json" },
+      body = vim.json.encode(bodies[i]),
+      timeout_ms = o.timeout_ms,
+    }, function(res)
+      if stopped then
+        return
+      end
+      if (res.status == 429 or res.status == 529) and not retried then
+        return vim.defer_fn(function()
+          if not stopped then
+            send(i, true)
+          end
+        end, o.retry_ms or 300)
+      end
+      handles[i] = nil
+      local failure = read(i, res)
+      if failure then
+        cancel()
+        return done(failure)
+      end
+      finished = finished + 1
+      if finished == #bodies then
+        stopped = true
+        done()
+      else
+        pump()
+      end
+    end)
+  end
+
+  pump = function()
+    while not stopped and next_i <= #bodies and vim.tbl_count(handles) < o.in_flight do
+      next_i = next_i + 1
+      send(next_i - 1, false)
+    end
+  end
+  pump()
+  return cancel
+end
+
 ---@param opts { in_flight: integer, max_requests: integer, threshold: number, retry_ms?: integer, measures?: ai_polish.Measure[] }
 ---@param on_marks fun(marks: { from: integer, to: integer }[], measure: ai_polish.Measure) each answered request's marks
 ---@param on_done fun(totals: table<ai_polish.Measure, integer>) marks per measure
@@ -143,72 +203,35 @@ function M.ask(text, api_key, opts, on_marks, on_done)
   end
   -- Requests beyond each measure's budget are not sent: a long text is marked only from its start.
   -- The measures take turns, so both reach the start of the text first.
-  local bodies = {}
+  local bodies, measure_of = {}, {}
   for i = 1, opts.max_requests do
     for _, measure in ipairs(measures) do
-      bodies[#bodies + 1] = of[measure][i] and { body = of[measure][i], measure = measure } or nil
+      if of[measure][i] then
+        bodies[#bodies + 1] = of[measure][i]
+        measure_of[#bodies] = measure
+      end
     end
   end
-  local handles, next_i, finished, stopped = {}, 1, 0, false
-  local pump
-
-  local function send(i, retried)
-    handles[i] = http.post({
-      url = M.endpoint,
-      headers = { Authorization = "Bearer " .. api_key, ["Content-Type"] = "application/json" },
-      body = vim.json.encode(bodies[i].body),
-      timeout_ms = TIMEOUT_MS,
-    }, function(res)
-      if stopped then
-        return
-      end
-      if (res.status == 429 or res.status == 529) and not retried then
-        return vim.defer_fn(function()
-          if not stopped then
-            send(i, true)
-          end
-        end, opts.retry_ms or 300)
-      end
-      handles[i] = nil
-      finished = finished + 1
-      local ok, data = pcall(vim.json.decode, res.status == 200 and res.body or "")
-      if ok and type(data) == "table" and type(data.answers) == "table" then
-        local measure = bodies[i].measure
-        local found = M.picks(split, data.answers, opts.threshold, measure)
-        if #found > 0 then
-          totals[measure] = totals[measure] + #found
-          on_marks(found, measure)
-        end
-      end
-      if finished == #bodies then
-        stopped = true
-        on_done(totals)
-      else
-        pump()
-      end
-    end)
-  end
-
-  pump = function()
-    while not stopped and next_i <= #bodies and vim.tbl_count(handles) < opts.in_flight do
-      next_i = next_i + 1
-      send(next_i - 1, false)
-    end
-  end
-
   if #bodies == 0 then
     on_done(totals)
-  else
-    pump()
   end
-  return {
-    cancel = function()
-      stopped = true
-      for _, h in pairs(handles) do
-        h.cancel()
+
+  local o = { in_flight = opts.in_flight, timeout_ms = TIMEOUT_MS, retry_ms = opts.retry_ms }
+  -- A request that fails loses only its own marks.
+  local cancel = post_all(bodies, api_key, o, function(i, res)
+    local ok, data = pcall(vim.json.decode, res.status == 200 and res.body or "")
+    if ok and type(data) == "table" and type(data.answers) == "table" then
+      local measure = measure_of[i]
+      local found = M.picks(split, data.answers, opts.threshold, measure)
+      if #found > 0 then
+        totals[measure] = totals[measure] + #found
+        on_marks(found, measure)
       end
-    end,
-  }
+    end
+  end, function()
+    on_done(totals)
+  end)
+  return { cancel = cancel }
 end
 
 -- The cut Kotobae's level constants were set on (marks.rs MARK_FROM). The underlines use their
@@ -225,78 +248,35 @@ local STATUS = { [401] = "bad_key", [403] = "bad_key", [422] = "invalid_request"
 function M.every(text, split, api_key, measure, cb, opts)
   opts = opts or {}
   local bodies = M.bodies(text, split, measure)
-  local handles, marks, next_i, finished, stopped = {}, {}, 1, 0, false
-  local pump
-
-  local function cancel()
-    stopped = true
-    for _, h in pairs(handles) do
-      h.cancel()
-    end
-  end
-  local function fail(code)
-    if not stopped then
-      cancel()
-      cb(nil, code)
-    end
-  end
-
-  local function send(i, retried)
-    handles[i] = http.post({
-      url = M.endpoint,
-      headers = { Authorization = "Bearer " .. api_key, ["Content-Type"] = "application/json" },
-      body = vim.json.encode(bodies[i]),
-      timeout_ms = opts.timeout_ms or 20000,
-    }, function(res)
-      if stopped then
-        return
-      end
-      if (res.status == 429 or res.status == 529) and not retried then
-        return vim.defer_fn(function()
-          if not stopped then
-            send(i, true)
-          end
-        end, opts.retry_ms or 300)
-      end
-      handles[i] = nil
-      if res.err then
-        return fail("transport")
-      end
-      if res.status ~= 200 then
-        return fail(STATUS[res.status] or "service_error")
-      end
-      local ok, data = pcall(vim.json.decode, res.body)
-      if not ok or type(data) ~= "table" or type(data.answers) ~= "table" then
-        return fail("invalid_response")
-      end
-      vim.list_extend(marks, M.picks(split, data.answers, M.level_from, measure))
-      finished = finished + 1
-      if finished == #bodies then
-        stopped = true
-        table.sort(marks, function(a, b)
-          return a.from < b.from
-        end)
-        cb(marks)
-      else
-        pump()
-      end
-    end)
-  end
-
-  pump = function()
-    while not stopped and next_i <= #bodies and vim.tbl_count(handles) < (opts.in_flight or 16) do
-      next_i = next_i + 1
-      send(next_i - 1, false)
-    end
-  end
-
+  local marks = {}
   if #bodies == 0 then
     vim.schedule(function()
       cb({})
     end)
-  else
-    pump()
   end
+
+  local o = { in_flight = opts.in_flight or 16, timeout_ms = opts.timeout_ms or 20000, retry_ms = opts.retry_ms }
+  local cancel = post_all(bodies, api_key, o, function(_, res)
+    if res.err then
+      return "transport"
+    end
+    if res.status ~= 200 then
+      return STATUS[res.status] or "service_error"
+    end
+    local ok, data = pcall(vim.json.decode, res.body)
+    if not ok or type(data) ~= "table" or type(data.answers) ~= "table" then
+      return "invalid_response"
+    end
+    vim.list_extend(marks, M.picks(split, data.answers, M.level_from, measure))
+  end, function(failure)
+    if failure then
+      return cb(nil, failure)
+    end
+    table.sort(marks, function(a, b)
+      return a.from < b.from
+    end)
+    cb(marks)
+  end)
   return { cancel = cancel }
 end
 
