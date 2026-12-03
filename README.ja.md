@@ -171,7 +171,7 @@ curl が入っているか、キーが設定されているかは `:checkhealth 
 | --- | --- |
 | 処理中 | エディター右下のフローティングウィンドウにスピナー（`⠋ AI Polish: proofreading 2/5 · 3 received…`）を表示します。スクロールや本文の装飾に影響されず、入力フォーカスも奪いません |
 | 提案の受信中 | Gemini の答えは届いた分から読みます。1件目の提案が届いた時点でポップアップを開き、後の提案は本文の順に一覧へ加わります。答えが終わるまで件数は `1/3…` と表示します。受信中も採用・却下できます。届いた分をすべて処理するとポップアップは閉じ、次の提案が届くと開き直します |
-| 完了 | 件数を通知します。控えている書き言葉への書き換えは別に数えます（`2 suggestion(s) · 3 written-style rewrite(s) held (S shows them)`）。挿入モード中などでポップアップを開けなかったときは `:AiPolish review` を案内します |
+| 完了 | 件数を通知します。控えている書き言葉への書き換えは別に数えます（`2 suggestion(s) · 3 written-style rewrite(s) held (S shows them)`）。場所を特定できなかった指摘と、Gemini が頼んだ形で書かなかった指摘（項目が欠けた、決まっていない種類など）は表示せず、末尾に数を出します（`(1 unlocatable, 1 unreadable ignored)`）。挿入モード中などでポップアップを開けなかったときは `:AiPolish review` を案内します |
 | 指摘なし | Kotobae と同じく、指摘が無くてもポップアップを開き、見出しに `問題なし` と出します。`S` もそのまま押せます。控えている書き言葉への書き換えがあれば見出しに件数を出します（`問題なし · 書き言葉にするなら +2件`）。`no issues found` も通知します。校正が失敗したときは開きません |
 | 誤りの気配 | Jev が不自然さを1より上と評価したのに印を付けなかったときは、`error suspected (unnaturalness 2) — Gemini is locating it` を通知します。Gemini の最初の提案が届くまで、スピナーは `error suspected · Gemini locating it…` と表示します |
 | エラー | HTTP ステータス、API のエラー文、安全性ブロックの理由を `vim.notify` の ERROR で表示 |

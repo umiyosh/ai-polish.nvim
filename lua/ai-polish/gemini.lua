@@ -18,9 +18,10 @@ local MAX_OUTPUT_TOKENS = 16384
 function M.build_body(text, ctx)
   local opts = config.options
   local split = ctx.split
+  -- JSON mode without a response schema: with one Gemini 3.8 waits 10-20 s before answering
+  -- (#53). The system prompt shows the form instead.
   local generation = {
     responseMimeType = "application/json",
-    responseJsonSchema = split and prompt.numbered_schema or prompt.schema,
     maxOutputTokens = MAX_OUTPUT_TOKENS,
     temperature = opts.temperature,
   }
@@ -76,23 +77,58 @@ function M.http_error(res)
   return ("HTTP %d: %s%s"):format(res.status, hint, detail and (" — " .. detail) or "")
 end
 
-local function str(v)
-  return type(v) == "string" and v or nil
-end
+local MAX_CANDIDATES = 3
 
----Validate one raw suggestion. Returns nil for items that are unusable.
-local function normalize(item)
+-- What the response schema enforced before #53, checked when the answer is read: every field the
+-- prompt asks for, of its type, and a category from the list (written style for numbered Japanese
+-- only).
+local FITS = {
+  integer = function(v)
+    return type(v) == "number" and v == math.floor(v)
+  end,
+  string = function(v)
+    return type(v) == "string"
+  end,
+  candidates = function(v)
+    return type(v) == "table" and #v > 0 and vim.iter(v):all(function(a)
+      return type(a) == "string"
+    end)
+  end,
+  category = function(v, by_number)
+    return vim.tbl_contains(prompt.categories, v) or (by_number and v == prompt.SPOKEN)
+  end,
+}
+local KIND = {
+  from = "integer",
+  to = "integer",
+  before = "string",
+  after = "candidates",
+  context_before = "string",
+  context_after = "string",
+  message = "string",
+  category = "category",
+}
+
+---Validate one raw suggestion. Returns nil for items that are unusable, and true as the second
+---value when the item is not in the asked form rather than one that merely changes nothing.
+---@param by_number boolean the request named places by phrase numbers
+---@return table|nil suggestion, boolean|nil unreadable
+local function normalize(item, by_number)
   if type(item) ~= "table" then
+    return nil, true
+  end
+  for _, field in ipairs(by_number and prompt.fields.numbered or prompt.fields.context) do
+    if not FITS[KIND[field]](item[field], by_number) then
+      return nil, true
+    end
+  end
+  local before = item.before
+  if before == "" then
     return nil
   end
-  local before = str(item.before)
-  if not before or before == "" then
-    return nil
-  end
-  local after = {}
-  local seen = {}
-  for _, a in ipairs(type(item.after) == "table" and item.after or { item.after }) do
-    if type(a) == "string" and a ~= before and not seen[a] then
+  local after, seen = {}, {}
+  for _, a in ipairs(item.after) do
+    if a ~= before and not seen[a] and #after < MAX_CANDIDATES then
       seen[a] = true
       after[#after + 1] = a
     end
@@ -100,24 +136,23 @@ local function normalize(item)
   if #after == 0 then
     return nil
   end
-  local known = vim.tbl_contains(prompt.categories, item.category) or item.category == prompt.SPOKEN
-  local category = known and item.category or "style"
   return {
-    from = type(item.from) == "number" and item.from or nil,
-    to = type(item.to) == "number" and item.to or nil,
+    from = item.from,
+    to = item.to,
     before = before,
     after = after,
-    context_before = str(item.context_before) or "",
-    context_after = str(item.context_after) or "",
-    message = str(item.message) or "",
-    category = category,
-    severity = prompt.severity_of(category),
+    context_before = item.context_before or "",
+    context_after = item.context_after or "",
+    message = item.message,
+    category = item.category,
+    severity = prompt.severity_of(item.category),
   }
 end
 
 ---Parse a generateContent response body.
+---@param by_number? boolean the request named places by phrase numbers
 ---@return table[]|nil suggestions, string|nil err, table|nil usage
-function M.parse_response(body)
+function M.parse_response(body, by_number)
   local ok, decoded = pcall(vim.json.decode, body, { luanil = { object = true, array = true } })
   if not ok or type(decoded) ~= "table" then
     return nil, "invalid JSON from Gemini API"
@@ -152,7 +187,7 @@ function M.parse_response(body)
   end
   local out = {}
   for _, item in ipairs(payload.suggestions) do
-    local s = normalize(item)
+    local s = normalize(item, by_number == true)
     if s then
       out[#out + 1] = s
     end
@@ -203,7 +238,7 @@ function M.proofread(text, ctx, cb)
       if err then
         return cb(nil, err)
       end
-      local sugs, perr, usage = M.parse_response(res.body)
+      local sugs, perr, usage = M.parse_response(res.body, ctx.split ~= nil)
       if not sugs or not ctx.split then
         return cb(sugs, perr, usage)
       end
@@ -234,8 +269,9 @@ end
 ---review never comes twice.
 ---@param text string
 ---@param ctx { filetype?: string, language?: string, split?: { units: ai_polish.Unit[] } }
+---Suggestions not in the asked form are dropped one by one; `on_done` gets how many.
 ---@param on_suggestions fun(suggestions: table[])
----@param on_done fun(err: string|nil, usage: table|nil)
+---@param on_done fun(err: string|nil, usage: table|nil, unreadable: integer)
 ---@return { cancel: fun() }
 function M.proofread_stream(text, ctx, on_suggestions, on_done)
   local key, key_err = config.api_key()
@@ -259,14 +295,16 @@ function M.proofread_stream(text, ctx, on_suggestions, on_done)
 
   local function attempt(n)
     local decoder, answer = stream.decoder(), stream.answer()
-    local failure
+    local failure, unreadable = nil, 0
     local function read(events)
       for _, data in ipairs(events) do
         local raws, err = answer.read(data)
         failure = failure or err
         local valid = {}
         for _, raw in ipairs(raws or {}) do
-          valid[#valid + 1] = normalize(raw)
+          local s, bad = normalize(raw, ctx.split ~= nil)
+          valid[#valid + 1] = s
+          unreadable = unreadable + (bad and 1 or 0)
         end
         if #valid > 0 and not handle.cancelled then
           delivered = delivered + #valid
@@ -293,11 +331,11 @@ function M.proofread_stream(text, ctx, on_suggestions, on_done)
       end
       local err = M.http_error(res)
       if err then
-        return on_done(err, answer.usage)
+        return on_done(err, answer.usage, unreadable + answer.invalid)
       end
       read(decoder.finish())
       local ok, ferr = answer.finish()
-      on_done(failure or (not ok and ferr) or nil, answer.usage)
+      on_done(failure or (not ok and ferr) or nil, answer.usage, unreadable + answer.invalid)
     end)
   end
   attempt(0)

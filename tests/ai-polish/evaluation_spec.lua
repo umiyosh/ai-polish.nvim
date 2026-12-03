@@ -257,6 +257,8 @@ describe("evaluation lifecycle", function()
                       {
                         before = "測試",
                         after = { "測定" },
+                        context_before = "",
+                        context_after = "",
                         message = "fix",
                         category = "typo",
                         severity = "warning",

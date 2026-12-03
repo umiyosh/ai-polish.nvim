@@ -96,7 +96,7 @@ end
 ---Run `chunks` through Gemini with bounded concurrency, handing over each chunk's suggestions
 ---as Gemini writes them (`on_arrive(i, suggestions)`).
 local function run_chunks(chunks, ctx, on_arrive, on_progress, on_done)
-  local errors = {}
+  local errors, unreadable = {}, 0
   local next_i, running, finished = 1, 0, 0
   local handles, cancelled = {}, false
 
@@ -111,19 +111,20 @@ local function run_chunks(chunks, ctx, on_arrive, on_progress, on_done)
         if not cancelled then
           on_arrive(i, sugs)
         end
-      end, function(err)
+      end, function(err, _, n)
         if cancelled then
           return
         end
         running = running - 1
         finished = finished + 1
         handles[i] = nil
+        unreadable = unreadable + (n or 0)
         if err then
           errors[#errors + 1] = err
         end
         on_progress(finished, #chunks)
         if finished == #chunks then
-          on_done(errors)
+          on_done(errors, unreadable)
         else
           pump()
         end
@@ -311,6 +312,19 @@ local function held_note(req)
   return note .. (req.opened and (" (%s shows them)"):format(key) or (" (:AiPolish review, then %s)"):format(key))
 end
 
+---Suggestions left out of the review: ones whose place could not be found, and ones not in the
+---form Gemini was asked for (#53).
+local function ignored_note(req)
+  local counts = {}
+  if req.dropped > 0 then
+    counts[#counts + 1] = ("%d unlocatable"):format(req.dropped)
+  end
+  if req.unreadable > 0 then
+    counts[#counts + 1] = ("%d unreadable"):format(req.unreadable)
+  end
+  return #counts > 0 and (" (%s ignored)"):format(table.concat(counts, ", ")) or ""
+end
+
 local function finish(bufnr, req, errors)
   if req.quiet then
     -- Keep the anchors and what Gemini wrote for `:AiPolish review`.
@@ -346,18 +360,10 @@ local function finish(bufnr, req, errors)
       or ("%d of %d request(s) failed: %s"):format(#errors, #req.chunks, errors[1])
     notify(msg, vim.log.levels.WARN)
   end
-  local dropped = req.dropped
   if received == 0 then
-    return notify(
-      "no issues found"
-        .. (dropped > 0 and (" (%d unlocatable suggestion(s) ignored)"):format(dropped) or "")
-        .. held_note(req)
-    )
+    return notify("no issues found" .. ignored_note(req) .. held_note(req))
   end
-  local msg = ("%d suggestion(s)"):format(received) .. held_note(req)
-  if dropped > 0 then
-    msg = msg .. (" (%d unlocatable ignored)"):format(dropped)
-  end
+  local msg = ("%d suggestion(s)"):format(received) .. held_note(req) .. ignored_note(req)
   notify(req.opened and msg or (msg .. " — run :AiPolish review to review them"))
 end
 
@@ -475,6 +481,7 @@ function M.proofread(opts)
     arrivals = arrivals.start(bufnr, chunks, content, r[1], r[2]),
     received = 0,
     dropped = 0,
+    unreadable = 0,
   }
   req.marks = tentative.ask(bufnr, content, r[1], r[2], true)
   req.spinner = progress.start(bufnr)
@@ -518,8 +525,9 @@ function M.proofread(opts)
   end, function(done)
     job.done = done
     req.spinner.update(label())
-  end, function(errors)
+  end, function(errors, unreadable)
     jobs[bufnr] = nil
+    req.unreadable = unreadable
     req.spinner.stop()
     if vim.api.nvim_buf_is_valid(bufnr) then
       finish(bufnr, req, errors)
