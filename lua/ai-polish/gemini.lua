@@ -195,55 +195,54 @@ function M.parse_response(body, by_number)
   return out, nil, usage
 end
 
----Send one proofreading request. With `ctx.split` the suggestions come back placed by their unit
----numbers (`start`/`finish` in `text`), and `dropped` counts those that could not be placed.
----@param text string
----@param ctx { filetype?: string, split?: { units: ai_polish.Unit[] } }
----@param cb fun(suggestions: table[]|nil, err: string|nil, usage: table|nil, dropped: integer|nil)
----@return { cancel: fun() }
-function M.proofread(text, ctx, cb)
+---The request for one of the model's methods, or nil and why it cannot be sent.
+---@param method string `generateContent` or `streamGenerateContent?alt=sse`
+local function request(method, text, ctx)
   local key, key_err = config.api_key()
   if not key then
-    vim.schedule(function()
-      cb(nil, key_err)
-    end)
-    return { cancel = function() end }
+    return nil, key_err
   end
   local opts = config.options
-  local req = {
-    url = ("%s/models/%s:generateContent"):format(opts.endpoint, opts.model),
+  return {
+    url = ("%s/models/%s:%s"):format(opts.endpoint, opts.model, method),
     headers = { ["Content-Type"] = "application/json", ["x-goog-api-key"] = key },
     body = vim.json.encode(M.build_body(text, ctx)),
     timeout_ms = opts.timeout_ms,
   }
+end
 
+---Report why a request was not sent the way an answer comes: later, through the callback.
+local function unsent(report)
+  vim.schedule(report)
+  return { cancel = function() end }
+end
+
+---Send a request and, while it fails in a way that may pass, send it again after a growing wait.
+---`send` gets the handle and `stands(res)`: false when the request was cancelled or is being
+---retried, so its response is not the one to act on.
+---@param send fun(handle: { cancelled: boolean }, stands: fun(res: AiPolishHttpResponse): boolean): { cancel: fun() }
+---@param may_retry? fun(): boolean
+---@return { cancelled: boolean, cancel: fun() }
+local function attempts(send, may_retry)
   local handle = { cancelled = false }
   local current, timer
 
   local function attempt(n)
-    current = http.post(req, function(res)
+    current = send(handle, function(res)
       if handle.cancelled then
-        return
+        return false
       end
       local retryable = res.err or RETRYABLE[res.status]
-      if retryable and n < MAX_RETRIES and res.err ~= "request timed out" then
+      local again = retryable and n < MAX_RETRIES and res.err ~= "request timed out"
+      if again and (not may_retry or may_retry()) then
         timer = vim.defer_fn(function()
           if not handle.cancelled then
             attempt(n + 1)
           end
         end, 1000 * 2 ^ n)
-        return
+        return false
       end
-      local err = M.http_error(res)
-      if err then
-        return cb(nil, err)
-      end
-      local sugs, perr, usage = M.parse_response(res.body, ctx.split ~= nil)
-      if not sugs or not ctx.split then
-        return cb(sugs, perr, usage)
-      end
-      local placed, dropped = numbered.place_all(text, ctx.split, sugs)
-      cb(placed, nil, usage, dropped)
+      return true
     end)
   end
   attempt(0)
@@ -262,6 +261,38 @@ function M.proofread(text, ctx, cb)
   return handle
 end
 
+---Send one proofreading request. With `ctx.split` the suggestions come back placed by their unit
+---numbers (`start`/`finish` in `text`), and `dropped` counts those that could not be placed.
+---@param text string
+---@param ctx { filetype?: string, split?: { units: ai_polish.Unit[] } }
+---@param cb fun(suggestions: table[]|nil, err: string|nil, usage: table|nil, dropped: integer|nil)
+---@return { cancel: fun() }
+function M.proofread(text, ctx, cb)
+  local req, key_err = request("generateContent", text, ctx)
+  if not req then
+    return unsent(function()
+      cb(nil, key_err)
+    end)
+  end
+  return attempts(function(_, stands)
+    return http.post(req, function(res)
+      if not stands(res) then
+        return
+      end
+      local err = M.http_error(res)
+      if err then
+        return cb(nil, err)
+      end
+      local sugs, perr, usage = M.parse_response(res.body, ctx.split ~= nil)
+      if not sugs or not ctx.split then
+        return cb(sugs, perr, usage)
+      end
+      local placed, dropped = numbered.place_all(text, ctx.split, sugs)
+      cb(placed, nil, usage, dropped)
+    end)
+  end)
+end
+
 ---Stream one proofreading request (`streamGenerateContent?alt=sse`) and hand over each
 ---suggestion as soon as Gemini has written it, as Kotobae does. Suggestions are validated but
 ---not placed: with `ctx.split` they still carry their unit numbers (`from`/`to`).
@@ -274,26 +305,15 @@ end
 ---@param on_done fun(err: string|nil, usage: table|nil, unreadable: integer)
 ---@return { cancel: fun() }
 function M.proofread_stream(text, ctx, on_suggestions, on_done)
-  local key, key_err = config.api_key()
-  if not key then
-    vim.schedule(function()
+  local req, key_err = request("streamGenerateContent?alt=sse", text, ctx)
+  if not req then
+    return unsent(function()
       on_done(key_err)
     end)
-    return { cancel = function() end }
   end
-  local opts = config.options
-  local req = {
-    url = ("%s/models/%s:streamGenerateContent?alt=sse"):format(opts.endpoint, opts.model),
-    headers = { ["Content-Type"] = "application/json", ["x-goog-api-key"] = key },
-    body = vim.json.encode(M.build_body(text, ctx)),
-    timeout_ms = opts.timeout_ms,
-  }
-
-  local handle = { cancelled = false }
-  local current, timer
   local delivered = 0
 
-  local function attempt(n)
+  return attempts(function(handle, stands)
     local decoder, answer = stream.decoder(), stream.answer()
     local failure, unreadable = nil, 0
     local function read(events)
@@ -312,21 +332,12 @@ function M.proofread_stream(text, ctx, on_suggestions, on_done)
         end
       end
     end
-    current = http.stream(req, function(chunk)
+    return http.stream(req, function(chunk)
       if not handle.cancelled then
         read(decoder.push(chunk))
       end
     end, function(res)
-      if handle.cancelled then
-        return
-      end
-      local retryable = res.err or RETRYABLE[res.status]
-      if retryable and delivered == 0 and n < MAX_RETRIES and res.err ~= "request timed out" then
-        timer = vim.defer_fn(function()
-          if not handle.cancelled then
-            attempt(n + 1)
-          end
-        end, 1000 * 2 ^ n)
+      if not stands(res) then
         return
       end
       local err = M.http_error(res)
@@ -337,21 +348,9 @@ function M.proofread_stream(text, ctx, on_suggestions, on_done)
       local ok, ferr = answer.finish()
       on_done(failure or (not ok and ferr) or nil, answer.usage, unreadable + answer.invalid)
     end)
-  end
-  attempt(0)
-
-  function handle.cancel()
-    handle.cancelled = true
-    if timer then
-      pcall(function()
-        timer:stop()
-      end)
-    end
-    if current then
-      current.cancel()
-    end
-  end
-  return handle
+  end, function()
+    return delivered == 0
+  end)
 end
 
 return M
