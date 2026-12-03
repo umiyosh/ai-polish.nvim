@@ -677,6 +677,32 @@ describe("proofreading flow", function()
       popup._actions.accept()
       assert.same({ "the cat adn dog" }, lines(b))
     end)
+
+    ---How many marks a check keeps in the buffer: of its range, and of where its fixes go.
+    local function kept(b)
+      local region = vim.api.nvim_create_namespace("ai-polish-region")
+      local arrivals = require("ai-polish.arrivals").ns
+      return {
+        #vim.api.nvim_buf_get_extmarks(b, region, 0, -1, {}),
+        #vim.api.nvim_buf_get_extmarks(b, arrivals, 0, -1, {}),
+      }
+    end
+
+    it("keeps no mark of its range or of where its fixes go once it ends or is cancelled", function()
+      for _, over in ipairs({ "ends", "is cancelled" }) do
+        local b = open_buffer({ "teh cat adn dog" })
+        vim.cmd("AiPolish")
+        send('{"suggestions":[' .. suggestion("teh", "the", "", " cat"))
+        assert.same({ 1, 2 }, kept(b), over)
+        if over == "ends" then
+          send("]}", "STOP")
+          stream.cb({ status = 200, body = "" })
+        else
+          polish.cancel(b)
+        end
+        assert.same({ 0, 0 }, kept(b), over)
+      end
+    end)
   end)
 
   describe("when Jev finds nothing to fix", function()
