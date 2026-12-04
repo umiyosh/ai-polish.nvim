@@ -2,6 +2,8 @@
 -- Extmarks move with edits, so accepting one suggestion (or editing by hand) never
 -- invalidates the positions of the others. Before applying, the anchored text is
 -- compared with `before`; a mismatch means the spot was edited and the suggestion is stale.
+local text = require("ai-polish.text")
+
 local M = {}
 
 M.ns = vim.api.nvim_create_namespace("ai-polish")
@@ -241,6 +243,28 @@ function Session:remove(i)
   self:render()
 end
 
+---Whether `after` only adds text at an edge of `before` that is already there, just outside the
+---span: text typed at an edge stays outside it, so the user may have typed the addition by hand.
+local function typed_already(bufnr, row, col, end_row, end_col, before, after)
+  local n = #before
+  if #after <= n then
+    return false
+  end
+  if after:sub(1, n) == before then
+    local added = after:sub(n + 1)
+    local r, c = text.pos_at(added, #added, end_row, end_col)
+    local ok, got = pcall(vim.api.nvim_buf_get_text, bufnr, end_row, end_col, r, c, {})
+    return ok and table.concat(got, "\n") == added
+  end
+  if after:sub(-n) == before then
+    local added = after:sub(1, #after - n)
+    local _, lines = added:gsub("\n", "")
+    local got = table.concat(vim.api.nvim_buf_get_text(bufnr, math.max(row - lines, 0), 0, row, col, {}), "\n")
+    return got:sub(-#added) == added
+  end
+  return false
+end
+
 ---Replace the item's anchored text. Does not remove the item.
 ---@return boolean ok, string|nil err
 function Session:apply(item, replacement)
@@ -249,7 +273,7 @@ function Session:apply(item, replacement)
     return false, "the text of this suggestion was deleted"
   end
   local current = table.concat(vim.api.nvim_buf_get_text(self.bufnr, row, col, end_row, end_col, {}), "\n")
-  if current ~= item.before then
+  if current ~= item.before or typed_already(self.bufnr, row, col, end_row, end_col, item.before, replacement) then
     return false, "the text changed since proofreading"
   end
   if not vim.bo[self.bufnr].modifiable then
