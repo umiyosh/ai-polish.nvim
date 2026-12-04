@@ -33,14 +33,16 @@ local function hl_for(item, current)
 end
 
 -- A held rewrite keeps its extmark, so it moves with edits, but shows no underline.
+-- Text inserted at either edge stays outside the span, so accepting a suggestion that touches
+-- this one does not pull its replacement in (issue #48).
 local function mark_opts(item, current, range, hidden)
   return {
     id = range and item.mark or nil,
     end_row = range and range[3] or item.end_row,
     end_col = range and range[4] or item.end_col,
     hl_group = not hidden and hl_for(item, current) or nil,
-    right_gravity = false,
-    end_right_gravity = true,
+    right_gravity = true,
+    end_right_gravity = false,
     invalidate = true,
     priority = current and 200 or 150,
   }
@@ -239,6 +241,26 @@ function Session:remove(i)
   self:render()
 end
 
+---Whether `after` only adds text at an edge of `before` that is already there, just outside the
+---span: text typed at an edge stays outside it, so the user may have typed the addition by hand.
+---An added line break is left alone: one is always there at the end or start of a line.
+local function typed_already(bufnr, row, col, end_row, end_col, before, after)
+  local n = #before
+  local added, r, from, to
+  if #after > n and after:sub(1, n) == before then
+    added = after:sub(n + 1)
+    r, from, to = end_row, end_col, end_col + #added
+  elseif #after > n and after:sub(-n) == before then
+    added = after:sub(1, #after - n)
+    r, from, to = row, col - #added, col
+  end
+  if not added or added:find("\n", 1, true) or from < 0 then
+    return false
+  end
+  local ok, got = pcall(vim.api.nvim_buf_get_text, bufnr, r, from, r, to, {})
+  return ok and got[1] == added
+end
+
 ---Replace the item's anchored text. Does not remove the item.
 ---@return boolean ok, string|nil err
 function Session:apply(item, replacement)
@@ -247,7 +269,7 @@ function Session:apply(item, replacement)
     return false, "the text of this suggestion was deleted"
   end
   local current = table.concat(vim.api.nvim_buf_get_text(self.bufnr, row, col, end_row, end_col, {}), "\n")
-  if current ~= item.before then
+  if current ~= item.before or typed_already(self.bufnr, row, col, end_row, end_col, item.before, replacement) then
     return false, "the text changed since proofreading"
   end
   if not vim.bo[self.bufnr].modifiable then
