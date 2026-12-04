@@ -234,6 +234,13 @@ describe("session", function()
       assert.same({ "今日はとても" }, lines(b))
     end)
 
+    it("still drops one whose text gets an insertion inside it", function()
+      local b, s = touching()
+      vim.api.nvim_buf_set_text(b, 0, 12, 0, 12, { "X" })
+      assert.equals(1, s:prune())
+      assert.equals("わ", s:current().before)
+    end)
+
     it("undoing the earlier accept keeps the next one", function()
       local b, s = touching()
       s:accept()

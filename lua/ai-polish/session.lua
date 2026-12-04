@@ -33,14 +33,16 @@ local function hl_for(item, current)
 end
 
 -- A held rewrite keeps its extmark, so it moves with edits, but shows no underline.
+-- Text inserted at either edge stays outside the span, so accepting a suggestion that touches
+-- this one does not pull its replacement in (issue #48).
 local function mark_opts(item, current, range, hidden)
   return {
     id = range and item.mark or nil,
     end_row = range and range[3] or item.end_row,
     end_col = range and range[4] or item.end_col,
     hl_group = not hidden and hl_for(item, current) or nil,
-    right_gravity = false,
-    end_right_gravity = true,
+    right_gravity = true,
+    end_right_gravity = false,
     invalidate = true,
     priority = current and 200 or 150,
   }
