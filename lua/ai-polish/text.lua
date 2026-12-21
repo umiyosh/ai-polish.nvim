@@ -123,10 +123,10 @@ local function common_prefix(a, b)
 end
 
 ---Find the byte range of `s.before` in `text`, using the surrounding context to pick among
----duplicate occurrences.
+---duplicate occurrences. Two that fit it equally could each be the one meant, so neither is.
 ---@return integer|nil start, integer|nil finish  0-based, end-exclusive
 function M.locate(text, s)
-  local best, best_score
+  local best, best_score, tie
   local init = 1
   while true do
     local i, j = text:find(s.before, init, true)
@@ -136,11 +136,13 @@ function M.locate(text, s)
     local score = common_suffix(text:sub(1, i - 1), s.context_before or "")
       + common_prefix(text:sub(j + 1), s.context_after or "")
     if not best_score or score > best_score then
-      best, best_score = { i - 1, j }, score
+      best, best_score, tie = { i - 1, j }, score, false
+    elseif score == best_score then
+      tie = true
     end
     init = i + 1
   end
-  if best then
+  if best and not tie then
     return best[1], best[2]
   end
 end

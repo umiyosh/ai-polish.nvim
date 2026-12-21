@@ -162,6 +162,229 @@ describe("numbered", function()
     assert.is_nil(numbered.place(text, units, fix(2, 1, "確認", { "承認" })))
   end)
 
+  -- Issue #46: a typo lies in one word, so a typo fix that changes phrases apart holds more than
+  -- one fix, each to be accepted on its own.
+  describe("a typo fix over phrases apart", function()
+    local text = "目視による正読に移行したいけど、それは有料だ。"
+    local units = split(text, { "目視に", "よる", "正読に", "移行", "それは", "有料" })
+    local MIXED = "正読に移行したいけど、"
+    local REWORDED =
+      { "移行したいけど、", "移行したいけど、", { "移行したいけれど、" }, "typo" }
+
+    local function placed(after, category)
+      local list = numbered.place_all(text, units, { fix(3, 4, MIXED, after, category) })
+      return list
+    end
+
+    local function shown(list)
+      return vim.tbl_map(function(s)
+        return { text:sub(s.start + 1, s.finish), s.before, s.after, s.category }
+      end, list)
+    end
+
+    it("is placed as one fix per phrase it changes", function()
+      local got = placed({ "精読に移行したいけれど、" })
+      local typo = { "正読に", "正読に", { "精読に" }, "typo" }
+      assert.same({ typo, REWORDED }, shown(got))
+      assert.equals("目視による", got[1].context_before)
+      assert.equals("移行したいけど、そ", got[1].context_after:sub(1, #"移行したいけど、そ"))
+      assert.equals("理由", got[2].message)
+    end)
+
+    it("gives each phrase its part of every candidate, in order", function()
+      local typo = { "正読に", "正読に", { "精読に", "熟読に" }, "typo" }
+      local reworded = {
+        "移行したいけど、",
+        "移行したいけど、",
+        { "移行したいけれど、", "移行したいけれども、" },
+        "typo",
+      }
+      local after = { "精読に移行したいけれど、", "熟読に移行したいけれども、" }
+      assert.same({ typo, reworded }, shown(placed(after)))
+    end)
+
+    it("stays one fix when a candidate leaves one of the phrases as it is", function()
+      local after = { "精読に移行したいけど、", "精読に移行したいけれど、" }
+      assert.same({ { MIXED, MIXED, after, "typo" } }, shown(placed(after)))
+    end)
+
+    it("splits where a change starts or ends with a phrase", function()
+      local reworded =
+        { "移行したいけど、", "移行したいけど、", { "転向したいけど、" }, "typo" }
+      local typo = { "正読に", "正読に", { "精読に" }, "typo" }
+      assert.same({ typo, reworded }, shown(placed({ "精読に転向したいけど、" })))
+      typo = { "正読に", "正読に", { "精読へ" }, "typo" }
+      assert.same({ typo, REWORDED }, shown(placed({ "精読へ移行したいけれど、" })))
+    end)
+
+    it("stays one fix when it inserts where the phrases meet", function()
+      assert.equals(1, #placed({ "精読に、移行したいけど、" }))
+    end)
+
+    it("stays one fix when it changes one phrase", function()
+      local whole = { MIXED, MIXED, { "精読に移行したいけど、" }, "typo" }
+      assert.same({ whole }, shown(placed({ "精読に移行したいけど、" })))
+    end)
+
+    it("stays one fix when its changes meet where the phrases meet", function()
+      assert.equals(1, #placed({ "精読を以降したいけど、" }))
+    end)
+
+    it("stays one fix when it is not a typo", function()
+      assert.equals(1, #placed({ "精読に移行したいけれど、" }, "grammar"))
+      assert.equals(1, #placed({ "精読に移行したいけれど、" }, "spoken"))
+    end)
+  end)
+
+  -- What accepting gives: candidate `pick(s)` (the first by default, none when nil) of each
+  -- placed fix, applied to the text.
+  describe("accepting a typo fix over phrases apart", function()
+    local function applied(text, list, pick)
+      for i = #list, 1, -1 do
+        local s = list[i]
+        local a = (pick or function(x)
+          return x.after[1]
+        end)(s, i)
+        if a then
+          text = text:sub(1, s.start) .. a .. text:sub(s.finish + 1)
+        end
+      end
+      return text
+    end
+
+    local function each(n)
+      return function(s)
+        return s.after[n]
+      end
+    end
+
+    it("gives each candidate as Gemini wrote it when candidates change different phrases", function()
+      local text = "日付は5月1日で、曜日は金曜日です。"
+      local units = split(text, { "日付は", "5月", "曜日は", "金曜日" })
+      local candidates = { "5月1日で、曜日は木曜日", "5月2日で、曜日は金曜日" }
+      local list = numbered.place_all(text, units, { fix(2, 4, "5月1日で、曜日は金曜日", candidates) })
+      assert.equals("日付は5月1日で、曜日は木曜日です。", applied(text, list))
+      assert.equals("日付は5月2日で、曜日は金曜日です。", applied(text, list, each(2)))
+    end)
+
+    it("keeps けど when the first candidate fixes only the typo", function()
+      local text = "目視による正読に移行したいけど、それは有料だ。"
+      local units = split(text, { "目視に", "よる", "正読に", "移行", "それは", "有料" })
+      local candidates = { "精読に移行したいけど、", "精読に移行したいけれど、" }
+      local list = numbered.place_all(text, units, { fix(3, 4, "正読に移行したいけど、", candidates) })
+      assert.equals("目視による精読に移行したいけど、それは有料だ。", applied(text, list))
+    end)
+
+    it("lets the typo be accepted alone", function()
+      local text = "目視による正読に移行したいけど、それは有料だ。"
+      local units = split(text, { "目視に", "よる", "正読に", "移行", "それは", "有料" })
+      local list = numbered.place_all(
+        text,
+        units,
+        { fix(3, 4, "正読に移行したいけど、", { "精読に移行したいけれど、" }) }
+      )
+      local first = function(s, i)
+        return i == 1 and s.after[1] or nil
+      end
+      assert.equals("目視による精読に移行したいけど、それは有料だ。", applied(text, list, first))
+      assert.equals("目視による精読に移行したいけれど、それは有料だ。", applied(text, list))
+    end)
+
+    it("keeps a swap of two words whole", function()
+      local text = "西から日が昇り、東に沈む。"
+      local units = split(text, { "西から", "日が", "昇り", "東に", "沈む" })
+      local list =
+        numbered.place_all(text, units, { fix(1, 4, "西から日が昇り、東", { "東から日が昇り、西" }) })
+      assert.equals(1, #list)
+      assert.equals("東から日が昇り、西に沈む。", applied(text, list))
+    end)
+
+    it("keeps a swap inside two words whole", function()
+      local text = "この商品は税込み1000円で、税抜き1100円です。"
+      local units = split(text, { "この", "商品は", "税込み", "税抜き" })
+      local list = numbered.place_all(
+        text,
+        units,
+        { fix(3, 4, "税込み1000円で、税抜き", { "税抜き1000円で、税込み" }) }
+      )
+      assert.equals(1, #list)
+      assert.equals("この商品は税抜き1000円で、税込み1100円です。", applied(text, list))
+    end)
+
+    it("keeps a fix whole when two candidates share a phrase's part", function()
+      local text = "日付は5月3日で、曜日は月曜日です。"
+      local units = split(text, { "日付は", "5月", "曜日は", "月曜日" })
+      local candidates =
+        { "5月1日で、曜日は木曜日", "5月8日で、曜日は木曜日", "5月2日で、曜日は金曜日" }
+      local list = numbered.place_all(text, units, { fix(2, 4, "5月3日で、曜日は月曜日", candidates) })
+      assert.equals(1, #list)
+      for n, c in ipairs(candidates) do
+        assert.equals("日付は" .. c .. "です。", applied(text, list, each(n)))
+      end
+    end)
+
+    it("closes a bracket already closed after the fix, from a placed fix", function()
+      local text = "資料（正読の練習（初級）を配った。"
+      local units = split(text, { "資料", "（正読の", "練習", "（初級）を", "配った。" })
+      local list =
+        numbered.place_all(text, units, { fix(2, 4, "正読の練習（初級", { "精読の練習（初級）" }) })
+      local b = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(b, 0, -1, false, { text })
+      local items = vim.tbl_map(function(s)
+        return vim.tbl_extend("force", s, { row = 0, col = s.start, end_row = 0, end_col = s.finish })
+      end, list)
+      local s = require("ai-polish.session").create(b, items)
+      s:accept_all()
+      assert.same(
+        { "資料（精読の練習（初級））を配った。" },
+        vim.api.nvim_buf_get_lines(b, 0, -1, false)
+      )
+    end)
+
+    it("still splits the same typo fixed in two phrases", function()
+      local text = "正読に移り、正読を続ける。"
+      local units = split(text, { "正読に", "移り、", "正読を", "続ける" })
+      local list =
+        numbered.place_all(text, units, { fix(1, 3, "正読に移り、正読", { "精読に移り、精読" }) })
+      assert.equals(2, #list)
+      assert.equals(
+        "精読に移り、正読を続ける。",
+        applied(text, list, function(s, i)
+          return i == 1 and s.after[1] or nil
+        end)
+      )
+    end)
+  end)
+
+  it("drops a fix whose text is twice in its units, apart", function()
+    local text = "部品番号はA100B10です。"
+    local units = split(text, { "部品番号は", "A100B10です。" })
+    local placed, dropped = numbered.place_all(text, units, { fix(2, 2, "10", { "100" }) })
+    assert.same({}, placed)
+    assert.equals(1, dropped)
+  end)
+
+  it("keeps a fix of the phrase between the parts of a typo fix, in either order", function()
+    local text = "正読の試料をみんなに配ったけど、"
+    local units = split(text, { "正読の", "試料を", "みんなに", "配ったけど、" })
+    local ends = fix(1, 4, text, { "精読の試料をみんなに配ったけれど、" })
+    local middle = fix(2, 2, "試料", { "資料" })
+    for _, raws in ipairs({ { ends, middle }, { middle, ends } }) do
+      local placed = require("ai-polish.text").resolve(text, (numbered.place_all(text, units, raws)))
+      assert.equals(3, #placed)
+      local b = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(b, 0, -1, false, { text })
+      local items = vim.tbl_map(function(s)
+        return vim.tbl_extend("force", s, { row = 0, col = s.start, end_row = 0, end_col = s.finish })
+      end, placed)
+      local s = require("ai-polish.session").create(b, items)
+      s:accept()
+      s:accept()
+      s:reject()
+      assert.same({ "精読の資料をみんなに配ったけど、" }, vim.api.nvim_buf_get_lines(b, 0, -1, false))
+    end
+  end)
+
   it("places every fix and counts the ones it drops", function()
     local text = "訓練日程に確認した。"
     local units = split(text, { "訓練", "確認" })

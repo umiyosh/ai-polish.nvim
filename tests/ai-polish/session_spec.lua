@@ -277,6 +277,126 @@ describe("session", function()
       assert.same({ "今日は晴れています。" }, lines(b))
     end)
 
+    -- The text a suggestion adds may already be next to it in the text it was made for:
+    -- 「（初級」→「（初級）」 closes 「資料（」 in 「資料（正読の練習（初級）を…」.
+    describe("when the text already had it there", function()
+      local PAREN = "資料（正読の練習（初級）を配った。"
+      local CLOSED = "資料（正読の練習（初級））を配った。"
+      local at = #"資料（正読の練習"
+
+      it("adds it", function()
+        local b = buf_with({ PAREN })
+        local s = session.create(b, { item("（初級", "（初級）", 0, at) })
+        assert.is_true(s:accept())
+        assert.same({ CLOSED }, lines(b))
+      end)
+
+      it("adds it with accept_all", function()
+        local b = buf_with({ PAREN })
+        local s = session.create(b, { item("（初級", "（初級）", 0, at) })
+        assert.equals(1, (s:accept_all()))
+        assert.same({ CLOSED }, lines(b))
+      end)
+
+      it("is refused once the user typed one more, at the span or past the old one", function()
+        for _, typed_at in ipairs({ at + #"（初級", at + #"（初級）" }) do
+          local b = buf_with({ PAREN })
+          local s = session.create(b, { item("（初級", "（初級）", 0, at) })
+          vim.api.nvim_buf_set_text(b, 0, typed_at, 0, typed_at, { "）" })
+          assert.is_false((s:accept()))
+          assert.same({ CLOSED }, lines(b))
+        end
+      end)
+
+      it("adds it after edits elsewhere on the line", function()
+        local b = buf_with({ PAREN })
+        local s = session.create(b, { item("（初級", "（初級）", 0, at) })
+        vim.api.nvim_buf_set_text(b, 0, 0, 0, 0, { "）" })
+        vim.api.nvim_buf_set_text(b, 0, #"）" + #PAREN, 0, #"）" + #PAREN, { "）" })
+        assert.is_true(s:accept())
+        assert.same({ "）" .. CLOSED .. "）" }, lines(b))
+      end)
+
+      it("is refused once the user typed one more before the span", function()
+        local b = buf_with({ "「「はい」と言った。" })
+        local s = session.create(b, { item("はい", "「はい", 0, #"「「") })
+        assert.is_true(s:accept())
+        assert.same({ "「「「はい」と言った。" }, lines(b))
+        b = buf_with({ "「「はい」と言った。" })
+        s = session.create(b, { item("はい", "「はい", 0, #"「「") })
+        vim.api.nvim_buf_set_text(b, 0, #"「「", 0, #"「「", { "「" })
+        assert.is_false((s:accept()))
+      end)
+    end)
+
+    -- 「会場」→「会場に」 next to 「行く」→「にぎやかな所へ行く」: the に the other one puts there
+    -- is not one the user typed.
+    describe("next to a suggestion that adds the same text", function()
+      local BOTH = "会場ににぎやかな所へ行く。"
+
+      local function next_to()
+        local b = buf_with({ "会場行く。" })
+        local s = session.create(
+          b,
+          { item("会場", "会場に", 0, 0), item("行く", "にぎやかな所へ行く", 0, #"会場") }
+        )
+        return b, s
+      end
+
+      it("applies both with accept_all", function()
+        local b, s = next_to()
+        assert.equals(2, (s:accept_all()))
+        assert.same({ BOTH }, lines(b))
+      end)
+
+      it("applies both when the later one is accepted first", function()
+        local b, s = next_to()
+        s:move(1)
+        assert.is_true(s:accept())
+        assert.is_true(s:accept())
+        assert.same({ BOTH }, lines(b))
+      end)
+
+      it("applies both in order", function()
+        local b, s = next_to()
+        assert.is_true(s:accept())
+        assert.is_true(s:accept())
+        assert.same({ BOTH }, lines(b))
+      end)
+
+      it("refuses the first when the user typed its に", function()
+        local b, s = next_to()
+        vim.api.nvim_buf_set_text(b, 0, #"会場", 0, #"会場", { "に" })
+        s:move(1)
+        assert.is_true(s:accept())
+        assert.is_false((s:accept()))
+        assert.same({ BOTH }, lines(b))
+      end)
+
+      it("refuses the first when the user typed its に after the later one was undone", function()
+        local b, s = next_to()
+        s:move(1)
+        assert.is_true(s:accept())
+        assert.is_true(s:undo())
+        vim.api.nvim_buf_set_text(b, 0, #"会場", 0, #"会場", { "に" })
+        s:move(-1)
+        assert.equals("会場", s:current().before)
+        assert.is_false((s:accept()))
+        assert.same({ "会場に行く。" }, lines(b))
+      end)
+
+      it("applies both after the later one is undone and redone", function()
+        local b, s = next_to()
+        s:move(1)
+        assert.is_true(s:accept())
+        assert.is_true(s:undo())
+        assert.is_true(s:redo())
+        assert.equals("会場", s:current().before)
+        assert.is_true(s:accept())
+        assert.same({ BOTH }, lines(b))
+      end)
+    end)
+
     it("does not take the line break at the end of a line for a typed one", function()
       local b = buf_with({ "終わり。", "次の段落" })
       local s = session.create(b, { item("。", "。\n", 0, 9) })
