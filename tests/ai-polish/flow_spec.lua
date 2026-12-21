@@ -28,7 +28,7 @@ local function sug(before, after, cb, ca)
 end
 
 -- A fix in the numbered form Japanese requests use: `before` (found inside `near`) named by the
--- number of the unit it lies in, whatever units BudouX made.
+-- numbers of the units it lies in, whatever units BudouX made.
 local function nsug(req, near, before, after)
   local text = vim.json.decode(req.body).contents[1].parts[1].text
   local starts, removed = {}, 0
@@ -38,14 +38,17 @@ local function nsug(req, near, before, after)
   end
   local plain = text:gsub("〔%d+〕", "")
   local at = assert(plain:find(near, 1, true), near) + assert(near:find(before, 1, true)) - 1
-  local n
-  for _, s in ipairs(starts) do
-    if s.at <= at then
-      n = s.n
+  local function unit_at(pos)
+    local n
+    for _, s in ipairs(starts) do
+      if s.at <= pos then
+        n = s.n
+      end
     end
+    return n
   end
   local s = sug(before, after)
-  s.from, s.to, s.context_before, s.context_after = n, n, nil, nil
+  s.from, s.to, s.context_before, s.context_after = unit_at(at), unit_at(at + #before - 1), nil, nil
   return s
 end
 
@@ -381,6 +384,94 @@ describe("proofreading flow", function()
       wait_idle()
       vim.wait(100)
       assert.is_false(popup.is_open())
+    end)
+  end)
+
+  -- Issue #46: Gemini sometimes folds a rewording of the next phrase into a typo fix.
+  describe("a typo fix that also rewords another phrase", function()
+    local TEXT = "一方で、耳読してから目視による正読に移行したいけど、"
+      .. "それは有料で多分もう1冊電子書籍を買わないといけないから、そこだけもったいねーってなるね。"
+    local FIXED = TEXT:gsub("正読", "精読")
+    local MIXED = "正読に移行したいけど、"
+
+    local function mixed(req)
+      return nsug(req, MIXED, MIXED, "精読に移行したいけれど、")
+    end
+
+    local function spoken(req, near, before, after)
+      local s = nsug(req, near, before, after)
+      s.category = "spoken"
+      return s
+    end
+
+    local function check(suggestions)
+      local b = open_buffer({ TEXT })
+      reply = function(req)
+        return gemini_reply(suggestions(req))
+      end
+      vim.cmd("AiPolish")
+      wait_idle()
+      return b
+    end
+
+    it("lets the typo be accepted alone and leaves けど as written", function()
+      local b = check(function(req)
+        return { mixed(req) }
+      end)
+      assert.equals("AI Polish: 2", polish.status(b))
+      assert.equals("正読に", popup.context().session:current().before)
+      popup._actions.accept()
+      assert.same({ FIXED }, lines(b))
+      popup._actions.reject()
+      assert.same({ FIXED }, lines(b))
+      assert.is_false(popup.is_open())
+    end)
+
+    it("still applies the whole of Gemini's fix when both parts are accepted", function()
+      local b = check(function(req)
+        return { mixed(req) }
+      end)
+      popup._actions.accept_all()
+      assert.same({ (FIXED:gsub("したいけど、", "したいけれど、")) }, lines(b))
+    end)
+
+    it("holds rewrites into written style back until S, as before", function()
+      local b = check(function(req)
+        return { mixed(req), spoken(req, "もったいねー", "もったいねー", "もったいない") }
+      end)
+      assert.equals("AI Polish: 2 (+1)", polish.status(b))
+      popup._actions.written()
+      assert.equals("AI Polish: 3", polish.status(b))
+    end)
+
+    it("adds nothing when the typo alone came first", function()
+      local b = check(function(req)
+        return { nsug(req, "正読に", "正読", "精読"), mixed(req) }
+      end)
+      assert.equals("AI Polish: 1", polish.status(b))
+      popup._actions.accept()
+      assert.same({ FIXED }, lines(b))
+    end)
+
+    it("keeps the typo alone that comes after it from showing twice", function()
+      local b = check(function(req)
+        return { mixed(req), nsug(req, "正読に", "正読", "精読") }
+      end)
+      assert.equals("AI Polish: 2", polish.status(b))
+    end)
+
+    it("keeps a grammar fix across phrases whole", function()
+      local b = open_buffer({ "雨なので、寒いから家にいる。" })
+      reply = function(req)
+        local s = nsug(req, "なので、寒いから", "なので、寒いから", "で寒いので")
+        s.category = "grammar"
+        return gemini_reply({ s })
+      end
+      vim.cmd("AiPolish")
+      wait_idle()
+      assert.equals("AI Polish: 1", polish.status(b))
+      popup._actions.accept()
+      assert.same({ "雨で寒いので家にいる。" }, lines(b))
     end)
   end)
 

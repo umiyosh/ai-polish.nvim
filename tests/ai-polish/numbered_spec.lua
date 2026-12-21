@@ -162,6 +162,60 @@ describe("numbered", function()
     assert.is_nil(numbered.place(text, units, fix(2, 1, "確認", { "承認" })))
   end)
 
+  -- Issue #46: a typo lies in one word, so a typo fix that changes phrases apart holds more than
+  -- one fix, each to be accepted on its own.
+  describe("a typo fix over phrases apart", function()
+    local text = "目視による正読に移行したいけど、それは有料だ。"
+    local units = split(text, { "目視に", "よる", "正読に", "移行", "それは", "有料" })
+    local MIXED = "正読に移行したいけど、"
+    local REWORDED =
+      { "移行したいけど、", "移行したいけど、", { "移行したいけれど、" }, "typo" }
+
+    local function placed(after, category)
+      local list = numbered.place_all(text, units, { fix(3, 4, MIXED, after, category) })
+      return list
+    end
+
+    local function shown(list)
+      return vim.tbl_map(function(s)
+        return { text:sub(s.start + 1, s.finish), s.before, s.after, s.category }
+      end, list)
+    end
+
+    it("is placed as one fix per phrase it changes", function()
+      local got = placed({ "精読に移行したいけれど、" })
+      local typo = { "正読に", "正読に", { "精読に" }, "typo" }
+      assert.same({ typo, REWORDED }, shown(got))
+      assert.equals("目視による", got[1].context_before)
+      assert.equals("移行したいけど、そ", got[1].context_after:sub(1, #"移行したいけど、そ"))
+      assert.equals("理由", got[2].message)
+    end)
+
+    it("gives each phrase the candidates that change it", function()
+      local after = {
+        "精読に移行したいけれど、",
+        "熟読に移行したいけれど、",
+        "精読に移行したいけど、",
+      }
+      local typo = { "正読に", "正読に", { "精読に", "熟読に" }, "typo" }
+      assert.same({ typo, REWORDED }, shown(placed(after)))
+    end)
+
+    it("stays one fix when it changes one phrase", function()
+      local whole = { MIXED, MIXED, { "精読に移行したいけど、" }, "typo" }
+      assert.same({ whole }, shown(placed({ "精読に移行したいけど、" })))
+    end)
+
+    it("stays one fix when its changes meet where the phrases meet", function()
+      assert.equals(1, #placed({ "精読を以降したいけど、" }))
+    end)
+
+    it("stays one fix when it is not a typo", function()
+      assert.equals(1, #placed({ "精読に移行したいけれど、" }, "grammar"))
+      assert.equals(1, #placed({ "精読に移行したいけれど、" }, "spoken"))
+    end)
+  end)
+
   it("places every fix and counts the ones it drops", function()
     local text = "訓練日程に確認した。"
     local units = split(text, { "訓練", "確認" })
