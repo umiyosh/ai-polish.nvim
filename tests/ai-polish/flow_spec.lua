@@ -540,6 +540,73 @@ describe("proofreading flow", function()
         assert.same({ "この商品は税抜き1000円で、税込み1100円です。" }, lines(b))
       end)
     end)
+
+    describe("with candidates that share a phrase's part", function()
+      local DATE = "日付は5月3日で、曜日は月曜日です。"
+      local SPAN = "5月3日で、曜日は月曜日"
+      local CANDIDATES =
+        { "5月1日で、曜日は木曜日", "5月8日で、曜日は木曜日", "5月2日で、曜日は金曜日" }
+
+      it("accepts each candidate as Gemini wrote it", function()
+        for n, c in ipairs(CANDIDATES) do
+          local b = typo_with(DATE, SPAN, CANDIDATES)
+          assert.equals("AI Polish: 1", polish.status(b))
+          popup._actions.accept(n)
+          assert.same({ "日付は" .. c .. "です。" }, lines(b), n)
+        end
+      end)
+
+      it("accepts all as Gemini's first candidate", function()
+        local b = typo_with(DATE, SPAN, CANDIDATES)
+        popup._actions.accept_all()
+        assert.same({ "日付は" .. CANDIDATES[1] .. "です。" }, lines(b))
+      end)
+    end)
+
+    -- 「（初級」 is closed by the ） already after it, which closes 「資料（」 instead.
+    describe("that closes a bracket", function()
+      local PAREN = "資料（正読の練習（初級）を配った。"
+      local CLOSED = "資料（精読の練習（初級））を配った。"
+
+      local function bracket()
+        return typo_with(PAREN, "正読の練習（初級", { "精読の練習（初級）" })
+      end
+
+      it("closes it with accept all", function()
+        local b = bracket()
+        assert.equals("AI Polish: 2", polish.status(b))
+        popup._actions.accept_all()
+        assert.same({ CLOSED }, lines(b))
+      end)
+
+      it("closes it when each part is accepted", function()
+        local b = bracket()
+        popup._actions.accept()
+        popup._actions.accept()
+        assert.same({ CLOSED }, lines(b))
+      end)
+
+      it("fixes the typo alone when the bracket is rejected", function()
+        local b = bracket()
+        popup._actions.accept()
+        popup._actions.reject()
+        assert.same({ "資料（精読の練習（初級）を配った。" }, lines(b))
+      end)
+
+      it("closes it from a fix of the bracket alone", function()
+        local b = typo_with(PAREN, "（初級", { "（初級）" })
+        popup._actions.accept()
+        assert.same({ "資料（正読の練習（初級））を配った。" }, lines(b))
+      end)
+
+      it("does not close it twice once the user closed it while the fix waits", function()
+        local b = bracket()
+        local at = #"資料（正読の練習（初級）"
+        vim.api.nvim_buf_set_text(b, 0, at, 0, at, { "）" })
+        popup._actions.accept_all()
+        assert.same({ CLOSED }, lines(b))
+      end)
+    end)
   end)
 
   it("surfaces API errors", function()
@@ -834,6 +901,24 @@ describe("proofreading flow", function()
       assert.equals("AI Polish: 1", polish.status(b))
       popup._actions.accept()
       assert.same({ "the cat adn dog" }, lines(b))
+    end)
+
+    it("does not close a bracket twice once the user closed it before the fix came", function()
+      for _, typed_at in ipairs({ #"資料（正読の練習（初級", #"資料（正読の練習（初級）" }) do
+        local b = open_buffer({ "資料（正読の練習（初級）を配った。" })
+        vim.cmd("AiPolish")
+        vim.api.nvim_buf_set_text(b, 0, typed_at, 0, typed_at, { "）" })
+        local s = nsug(
+          requests[#requests],
+          "正読の練習（初級",
+          "正読の練習（初級",
+          "精読の練習（初級）"
+        )
+        send('{"suggestions":[' .. vim.json.encode(s) .. "]}", "STOP")
+        stream.cb({ status = 200, body = "" })
+        popup._actions.accept_all()
+        assert.same({ "資料（精読の練習（初級））を配った。" }, lines(b), typed_at)
+      end
     end)
 
     ---How many marks a check keeps in the buffer: of its range, and of where its fixes go.

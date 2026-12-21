@@ -311,6 +311,36 @@ describe("numbered", function()
       assert.equals("この商品は税抜き1000円で、税込み1100円です。", applied(text, list))
     end)
 
+    it("keeps a fix whole when two candidates share a phrase's part", function()
+      local text = "日付は5月3日で、曜日は月曜日です。"
+      local units = split(text, { "日付は", "5月", "曜日は", "月曜日" })
+      local candidates =
+        { "5月1日で、曜日は木曜日", "5月8日で、曜日は木曜日", "5月2日で、曜日は金曜日" }
+      local list = numbered.place_all(text, units, { fix(2, 4, "5月3日で、曜日は月曜日", candidates) })
+      assert.equals(1, #list)
+      for n, c in ipairs(candidates) do
+        assert.equals("日付は" .. c .. "です。", applied(text, list, each(n)))
+      end
+    end)
+
+    it("closes a bracket already closed after the fix, from a placed fix", function()
+      local text = "資料（正読の練習（初級）を配った。"
+      local units = split(text, { "資料", "（正読の", "練習", "（初級）を", "配った。" })
+      local list =
+        numbered.place_all(text, units, { fix(2, 4, "正読の練習（初級", { "精読の練習（初級）" }) })
+      local b = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(b, 0, -1, false, { text })
+      local items = vim.tbl_map(function(s)
+        return vim.tbl_extend("force", s, { row = 0, col = s.start, end_row = 0, end_col = s.finish })
+      end, list)
+      local s = require("ai-polish.session").create(b, items)
+      s:accept_all()
+      assert.same(
+        { "資料（精読の練習（初級））を配った。" },
+        vim.api.nvim_buf_get_lines(b, 0, -1, false)
+      )
+    end)
+
     it("still splits the same typo fixed in two phrases", function()
       local text = "正読に移り、正読を続ける。"
       local units = split(text, { "正読に", "移り、", "正読を", "続ける" })
