@@ -564,6 +564,21 @@ describe("proofreading flow", function()
         popup._actions.accept_all()
         assert.same({ "精読の資料をみんなに配ったけれど、" }, lines(b))
       end)
+
+      it("leaves the rest of a fix it dropped free for a later fix", function()
+        local b = open_buffer({ SENT })
+        reply = function(req)
+          return gemini_reply({
+            nsug(req, "正読の試料", "正読の試料", "精読の資料"),
+            nsug(req, SENT, SENT, "精読の試料をみんなに配ったけれど、"),
+            nsug(req, "配ったけど", "配ったけど", "配ったけれど"),
+          })
+        end
+        vim.cmd("AiPolish")
+        wait_idle()
+        popup._actions.accept_all()
+        assert.same({ "精読の資料をみんなに配ったけれど、" }, lines(b))
+      end)
     end)
 
     describe("that swaps two words", function()
