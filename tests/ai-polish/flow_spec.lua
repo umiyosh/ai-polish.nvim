@@ -1042,6 +1042,12 @@ describe("proofreading flow", function()
         assert.same({ "Start originally going, then going home." }, lines(b))
       end)
 
+      it("does not add what is already there to a fix not found in the text sent", function()
+        local b = answered("We are home.", { { #"We are ", "going " } }, going)
+        popup._actions.accept_all()
+        assert.same({ "We are going home." }, lines(b))
+      end)
+
       it("does not add twice what the user typed before a word", function()
         local b = answered("I am happy.", { { #"I am ", "very " } }, function()
           return { sug("happy", "very happy", "I am ", ".") }
