@@ -356,6 +356,14 @@ describe("numbered", function()
     end)
   end)
 
+  it("drops a fix whose text is twice in its units, apart", function()
+    local text = "部品番号はA100B10です。"
+    local units = split(text, { "部品番号は", "A100B10です。" })
+    local placed, dropped = numbered.place_all(text, units, { fix(2, 2, "10", { "100" }) })
+    assert.same({}, placed)
+    assert.equals(1, dropped)
+  end)
+
   it("places every fix and counts the ones it drops", function()
     local text = "訓練日程に確認した。"
     local units = split(text, { "訓練", "確認" })

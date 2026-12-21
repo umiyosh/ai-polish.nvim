@@ -84,6 +84,12 @@ describe("text.locate / resolve", function()
     assert.equals("def", out[2].before)
     assert.equals(14, out[2].start)
   end)
+
+  it("drops a suggestion whose context fits two places equally", function()
+    local out, dropped = text.resolve("Check f(x) and f(x.", { sug("x", "f(", "") })
+    assert.same({}, out)
+    assert.equals(1, dropped)
+  end)
 end)
 
 describe("text.pos_at", function()
