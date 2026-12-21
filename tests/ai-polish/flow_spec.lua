@@ -473,6 +473,73 @@ describe("proofreading flow", function()
       popup._actions.accept()
       assert.same({ "雨で寒いので家にいる。" }, lines(b))
     end)
+
+    ---One typo fix of `before` (found in `text`) with these candidates, in a buffer of `text`.
+    local function typo_with(text, before, candidates)
+      local b = open_buffer({ text })
+      reply = function(req)
+        local s = nsug(req, before, before, candidates[1])
+        s.after = candidates
+        return gemini_reply({ s })
+      end
+      vim.cmd("AiPolish")
+      wait_idle()
+      return b
+    end
+
+    describe("with candidates that change different phrases", function()
+      local DATE = "日付は5月1日で、曜日は金曜日です。"
+      local SPAN = "5月1日で、曜日は金曜日"
+      local FIRST, SECOND = "5月1日で、曜日は木曜日", "5月2日で、曜日は金曜日"
+
+      it("accepts all as Gemini's first candidate", function()
+        local b = typo_with(DATE, SPAN, { FIRST, SECOND })
+        popup._actions.accept_all()
+        assert.same({ "日付は5月1日で、曜日は木曜日です。" }, lines(b))
+      end)
+
+      it("accepts each candidate as Gemini wrote it", function()
+        local b = typo_with(DATE, SPAN, { FIRST, SECOND })
+        popup._actions.accept(2)
+        assert.same({ "日付は5月2日で、曜日は金曜日です。" }, lines(b))
+        assert.is_false(popup.is_open())
+      end)
+
+      it("leaves the text as it was when rejected", function()
+        local b = typo_with(DATE, SPAN, { FIRST, SECOND })
+        popup._actions.reject()
+        assert.same({ DATE }, lines(b))
+        assert.is_false(popup.is_open())
+      end)
+
+      it("keeps けど when the first candidate fixes only the typo", function()
+        local b =
+          typo_with(TEXT, MIXED, { "精読に移行したいけど、", "精読に移行したいけれど、" })
+        popup._actions.accept_all()
+        assert.same({ FIXED }, lines(b))
+      end)
+    end)
+
+    describe("that swaps two words", function()
+      it("accepts the swap whole", function()
+        local b = typo_with(
+          "西から日が昇り、東に沈む。",
+          "西から日が昇り、東",
+          { "東から日が昇り、西" }
+        )
+        assert.equals("AI Polish: 1", polish.status(b))
+        popup._actions.accept()
+        assert.same({ "東から日が昇り、西に沈む。" }, lines(b))
+      end)
+
+      it("accepts a swap inside words whole", function()
+        local text = "この商品は税込み1000円で、税抜き1100円です。"
+        local b = typo_with(text, "税込み1000円で、税抜き", { "税抜き1000円で、税込み" })
+        assert.equals("AI Polish: 1", polish.status(b))
+        popup._actions.accept()
+        assert.same({ "この商品は税抜き1000円で、税込み1100円です。" }, lines(b))
+      end)
+    end)
   end)
 
   it("surfaces API errors", function()

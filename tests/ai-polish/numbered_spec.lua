@@ -191,14 +191,21 @@ describe("numbered", function()
       assert.equals("理由", got[2].message)
     end)
 
-    it("gives each phrase the candidates that change it", function()
-      local after = {
-        "精読に移行したいけれど、",
-        "熟読に移行したいけれど、",
-        "精読に移行したいけど、",
-      }
+    it("gives each phrase its part of every candidate, in order", function()
       local typo = { "正読に", "正読に", { "精読に", "熟読に" }, "typo" }
-      assert.same({ typo, REWORDED }, shown(placed(after)))
+      local reworded = {
+        "移行したいけど、",
+        "移行したいけど、",
+        { "移行したいけれど、", "移行したいけれども、" },
+        "typo",
+      }
+      local after = { "精読に移行したいけれど、", "熟読に移行したいけれども、" }
+      assert.same({ typo, reworded }, shown(placed(after)))
+    end)
+
+    it("stays one fix when a candidate leaves one of the phrases as it is", function()
+      local after = { "精読に移行したいけど、", "精読に移行したいけれど、" }
+      assert.same({ { MIXED, MIXED, after, "typo" } }, shown(placed(after)))
     end)
 
     it("splits where a change starts or ends with a phrase", function()
@@ -226,6 +233,96 @@ describe("numbered", function()
     it("stays one fix when it is not a typo", function()
       assert.equals(1, #placed({ "精読に移行したいけれど、" }, "grammar"))
       assert.equals(1, #placed({ "精読に移行したいけれど、" }, "spoken"))
+    end)
+  end)
+
+  -- What accepting gives: candidate `pick(s)` (the first by default, none when nil) of each
+  -- placed fix, applied to the text.
+  describe("accepting a typo fix over phrases apart", function()
+    local function applied(text, list, pick)
+      for i = #list, 1, -1 do
+        local s = list[i]
+        local a = (pick or function(x)
+          return x.after[1]
+        end)(s, i)
+        if a then
+          text = text:sub(1, s.start) .. a .. text:sub(s.finish + 1)
+        end
+      end
+      return text
+    end
+
+    local function each(n)
+      return function(s)
+        return s.after[n]
+      end
+    end
+
+    it("gives each candidate as Gemini wrote it when candidates change different phrases", function()
+      local text = "日付は5月1日で、曜日は金曜日です。"
+      local units = split(text, { "日付は", "5月", "曜日は", "金曜日" })
+      local candidates = { "5月1日で、曜日は木曜日", "5月2日で、曜日は金曜日" }
+      local list = numbered.place_all(text, units, { fix(2, 4, "5月1日で、曜日は金曜日", candidates) })
+      assert.equals("日付は5月1日で、曜日は木曜日です。", applied(text, list))
+      assert.equals("日付は5月2日で、曜日は金曜日です。", applied(text, list, each(2)))
+    end)
+
+    it("keeps けど when the first candidate fixes only the typo", function()
+      local text = "目視による正読に移行したいけど、それは有料だ。"
+      local units = split(text, { "目視に", "よる", "正読に", "移行", "それは", "有料" })
+      local candidates = { "精読に移行したいけど、", "精読に移行したいけれど、" }
+      local list = numbered.place_all(text, units, { fix(3, 4, "正読に移行したいけど、", candidates) })
+      assert.equals("目視による精読に移行したいけど、それは有料だ。", applied(text, list))
+    end)
+
+    it("lets the typo be accepted alone", function()
+      local text = "目視による正読に移行したいけど、それは有料だ。"
+      local units = split(text, { "目視に", "よる", "正読に", "移行", "それは", "有料" })
+      local list = numbered.place_all(
+        text,
+        units,
+        { fix(3, 4, "正読に移行したいけど、", { "精読に移行したいけれど、" }) }
+      )
+      local first = function(s, i)
+        return i == 1 and s.after[1] or nil
+      end
+      assert.equals("目視による精読に移行したいけど、それは有料だ。", applied(text, list, first))
+      assert.equals("目視による精読に移行したいけれど、それは有料だ。", applied(text, list))
+    end)
+
+    it("keeps a swap of two words whole", function()
+      local text = "西から日が昇り、東に沈む。"
+      local units = split(text, { "西から", "日が", "昇り", "東に", "沈む" })
+      local list =
+        numbered.place_all(text, units, { fix(1, 4, "西から日が昇り、東", { "東から日が昇り、西" }) })
+      assert.equals(1, #list)
+      assert.equals("東から日が昇り、西に沈む。", applied(text, list))
+    end)
+
+    it("keeps a swap inside two words whole", function()
+      local text = "この商品は税込み1000円で、税抜き1100円です。"
+      local units = split(text, { "この", "商品は", "税込み", "税抜き" })
+      local list = numbered.place_all(
+        text,
+        units,
+        { fix(3, 4, "税込み1000円で、税抜き", { "税抜き1000円で、税込み" }) }
+      )
+      assert.equals(1, #list)
+      assert.equals("この商品は税抜き1000円で、税込み1100円です。", applied(text, list))
+    end)
+
+    it("still splits the same typo fixed in two phrases", function()
+      local text = "正読に移り、正読を続ける。"
+      local units = split(text, { "正読に", "移り、", "正読を", "続ける" })
+      local list =
+        numbered.place_all(text, units, { fix(1, 3, "正読に移り、正読", { "精読に移り、精読" }) })
+      assert.equals(2, #list)
+      assert.equals(
+        "精読に移り、正読を続ける。",
+        applied(text, list, function(s, i)
+          return i == 1 and s.after[1] or nil
+        end)
+      )
     end)
   end)
 
