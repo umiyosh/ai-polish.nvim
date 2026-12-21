@@ -1,12 +1,10 @@
 --- Places Gemini's streamed suggestions in the buffer as they arrive, as Kotobae's main window
---- does (src/proofread/ui/arrivals.ts): positions follow the edits made since the text was sent,
---- a suggestion whose text was edited is dropped, and one overlapping a suggestion that already
---- arrived (even one handled since) is dropped.
----
---- Each unit of a numbered chunk is anchored with an extmark when the text is sent, so a fix
---- named by unit numbers is looked for where those units are now, and a typo fix over units apart
---- is reviewed one unit at a time (numbered.pieces). Text that is not split
---- (English, Chinese) is searched for by `before` and its context.
+--- does (src/proofread/ui/arrivals.ts). Each fix is found in the text as it was sent, where
+--- Gemini read it (numbered.place_span by unit numbers, text.locate by context), and moved
+--- through the edits made since. One whose text was edited, or that could mean either of two
+--- places, is dropped: the same words elsewhere in the text now are never taken for it. One
+--- overlapping a suggestion that already arrived (even one handled since) is dropped too, and a
+--- typo fix over units apart is reviewed one unit at a time (numbered.pieces).
 local numbered = require("ai-polish.numbered")
 local session = require("ai-polish.session")
 local text = require("ai-polish.text")
@@ -17,22 +15,54 @@ M.ns = vim.api.nvim_create_namespace("ai-polish-arrivals")
 
 ---@class AiPolishArrivals
 ---@field bufnr integer
----@field chunks { extent: integer, units?: integer[], offset: integer, size: integer, split?: table }[]
----@field arrived integer[] extmarks of every suggestion placed so far
+---@field chunks { extent: integer, offset: integer, size: integer, split?: table }[]
 ---@field sent string the text sent, with the rest of its first and last lines
 ---@field base integer where the text sent starts in `sent`
+---@field origin integer the buffer byte offset of `sent` when it was sent
+---@field edits { at: integer, old: integer, new: integer }[] buffer edits since, in bytes
+---@field lost boolean the buffer was read again or unloaded: nothing is placed any more
+---@field arrived integer[][] the ranges in `sent` of every suggestion placed so far
 local Arrivals = {}
 Arrivals.__index = Arrivals
 
--- Text typed at either edge of a span stays outside it; deleting all of it invalidates it.
-local function anchor(bufnr, row, col, end_row, end_col)
-  return vim.api.nvim_buf_set_extmark(bufnr, M.ns, row, col, {
-    end_row = end_row,
-    end_col = end_col,
-    right_gravity = true,
-    end_right_gravity = false,
-    invalidate = true,
+-- One listener per buffer records each edit for every check of it still running.
+local watching = {}
+
+local function watch(self)
+  local checks = watching[self.bufnr]
+  if checks then
+    checks[self] = true
+    return
+  end
+  checks = { [self] = true }
+  local function lose()
+    for a in pairs(checks) do
+      a.lost = true
+    end
+  end
+  local ok = vim.api.nvim_buf_attach(self.bufnr, false, {
+    on_bytes = function(_, buf, _, _, _, at, _, _, old, _, _, new)
+      if next(checks) == nil then
+        watching[buf] = nil
+        return true
+      end
+      for a in pairs(checks) do
+        a.edits[#a.edits + 1] = { at = at, old = old, new = new }
+      end
+    end,
+    on_reload = lose,
+    on_detach = function(_, buf)
+      lose()
+      if watching[buf] == checks then
+        watching[buf] = nil
+      end
+    end,
   })
+  if ok then
+    watching[self.bufnr] = checks
+  else
+    self.lost = true
+  end
 end
 
 ---Anchor the chunks of a check. `content` starts at (`row0`, `col0`) in the buffer.
@@ -50,64 +80,77 @@ function M.start(bufnr, chunks, content, row0, col0)
   local self = setmetatable({
     bufnr = bufnr,
     chunks = {},
-    arrived = {},
     sent = head .. content .. tail,
     base = #head,
+    origin = vim.api.nvim_buf_get_offset(bufnr, row0),
+    edits = {},
+    lost = false,
+    arrived = {},
   }, Arrivals)
   for i, c in ipairs(chunks) do
     local r1, c1 = pos(c.offset)
     local r2, c2 = pos(c.offset + #c.text)
-    local entry = { extent = anchor(bufnr, r1, c1, r2, c2), offset = c.offset, size = #c.text, split = c.split }
-    if c.split then
-      entry.units = {}
-      for n, u in ipairs(c.split.units) do
-        local ur1, uc1 = pos(c.offset + u.from)
-        local ur2, uc2 = pos(c.offset + u.to)
-        entry.units[n] = anchor(bufnr, ur1, uc1, ur2, uc2)
-      end
-    end
-    self.chunks[i] = entry
+    -- Jev's marks are cleared up to where a chunk lies now (tentative.reached).
+    local extent = vim.api.nvim_buf_set_extmark(bufnr, M.ns, r1, c1, {
+      end_row = r2,
+      end_col = c2,
+      right_gravity = true,
+      end_right_gravity = false,
+      invalidate = true,
+    })
+    self.chunks[i] = { extent = extent, offset = c.offset, size = #c.text, split = c.split }
   end
+  watch(self)
   return self
 end
 
----Current range of an anchor, or nil when its text was deleted.
-function Arrivals:range(id)
-  local m = vim.api.nvim_buf_get_extmark_by_id(self.bufnr, M.ns, id, { details = true })
+---Where chunk `i` lies now.
+function Arrivals:scope(i)
+  local m = vim.api.nvim_buf_get_extmark_by_id(self.bufnr, M.ns, self.chunks[i].extent, { details = true })
   if not m[1] or m[3].invalid then
     return nil
   end
   return { row = m[1], col = m[2], end_row = m[3].end_row, end_col = m[3].end_col }
 end
 
----Where chunk `i` lies now.
-function Arrivals:scope(i)
-  return self:range(self.chunks[i].extent)
-end
-
-local function before(ar, ac, br, bc)
-  return ar < br or (ar == br and ac < bc)
-end
-
-local function overlaps(x, y)
-  return before(x.row, x.col, y.end_row, y.end_col) and before(y.row, y.col, x.end_row, x.end_col)
-end
-
----Where the fix `raw` names lay in `self.sent`, found in chunk `chunk` as it was sent the way it
----is found now: by its unit numbers, or by `before` and its context. Nil when it is not there.
----@return { start: integer, before: string }|nil
-function Arrivals:sent_span(chunk, raw)
-  local at = self.base + chunk.offset
-  local sent = self.sent:sub(at + 1, at + chunk.size)
-  local s
-  if chunk.split then
-    local units = chunk.split.units
-    s = numbered.place_span(sent, units[raw.from].from, units[raw.to].to, raw)
-  else
-    local a, b = text.locate(sent, raw)
-    s = a and { start = a, before = sent:sub(a + 1, b) }
+---Bytes `a`..`b` of `sent` moved through the edits since, as buffer byte offsets, or nil when
+---an edit reached inside them. Text typed right before them moves them; right after, not.
+function Arrivals:now(a, b)
+  a, b = self.origin + a, self.origin + b
+  for _, e in ipairs(self.edits) do
+    if e.at + e.old <= a then
+      a, b = a + e.new - e.old, b + e.new - e.old
+    elseif e.at < b then
+      return nil
+    end
   end
-  return s and { start = at + s.start, before = s.before }
+  return a, b
+end
+
+---Row and column of buffer byte offset `off`.
+local function pos_of(bufnr, off)
+  local lo, hi = 0, vim.api.nvim_buf_line_count(bufnr) - 1
+  while lo < hi do
+    local mid = math.floor((lo + hi + 1) / 2)
+    if vim.api.nvim_buf_get_offset(bufnr, mid) <= off then
+      lo = mid
+    else
+      hi = mid - 1
+    end
+  end
+  return lo, off - vim.api.nvim_buf_get_offset(bufnr, lo)
+end
+
+---Where bytes `a`..`b` of `sent` are now, as a buffer byte offset, when they still read `before`.
+function Arrivals:moved(a, b, before)
+  local from, to = self:now(a, b)
+  if not from then
+    return nil
+  end
+  local r1, c1 = pos_of(self.bufnr, from)
+  local r2, c2 = pos_of(self.bufnr, to)
+  local ok, got = pcall(vim.api.nvim_buf_get_text, self.bufnr, r1, c1, r2, c2, {})
+  return ok and table.concat(got, "\n") == before and from or nil
 end
 
 ---Turn suggestions of chunk `i` into review items at their current buffer positions.
@@ -115,68 +158,43 @@ end
 ---@return table[] items with row, col, end_row, end_col, integer dropped
 function Arrivals:place(i, raws)
   local chunk = self.chunks[i]
-  local scope = self:scope(i)
   local items, dropped = {}, 0
-  if not scope then
+  if self.lost then
     return items, #raws
   end
-  -- The chunk's current text: units are looked up in it, and positions converted back from it.
-  local lines = vim.api.nvim_buf_get_text(self.bufnr, scope.row, scope.col, scope.end_row, scope.end_col, {})
-  local cur = table.concat(lines, "\n")
-  local function offset(row, col)
-    return text.offset_at(cur, row, col, scope.row, scope.col)
-  end
-  local function at(s)
-    local row, col = text.pos_at(cur, s.start, scope.row, scope.col)
-    local end_row, end_col = text.pos_at(cur, s.finish, scope.row, scope.col)
-    return vim.tbl_extend("force", s, { row = row, col = col, end_row = end_row, end_col = end_col })
-  end
-  local function taken(item)
-    for _, id in ipairs(self.arrived) do
-      local r = self:range(id)
-      if r and overlaps(r, item) then
-        return true
-      end
-    end
-    return false
+  -- The chunk as sent: fixes are found in it, and their offsets are bytes of `sent` from `at`.
+  local at = self.base + chunk.offset
+  local sent = self.sent:sub(at + 1, at + chunk.size)
+  local function taken(a, b)
+    return vim.iter(self.arrived):any(function(r)
+      return a < r[2] and r[1] < b
+    end)
   end
   for _, raw in ipairs(raws) do
     local s, seams
-    if chunk.units then
-      local first = numbered.in_range(raw, #chunk.units) and self:range(chunk.units[raw.from])
-      local last = first and self:range(chunk.units[raw.to])
-      local lo = last and offset(first.row, first.col)
-      local hi = lo and offset(last.end_row, last.end_col)
-      s = hi and numbered.place_span(cur, lo, hi, raw)
-      if s then
-        seams = {}
-        for n = raw.from, raw.to - 1 do
-          local left, right = self:range(chunk.units[n]), self:range(chunk.units[n + 1])
-          seams[#seams + 1] = left and offset(left.end_row, left.end_col) or nil
-          seams[#seams + 1] = right and offset(right.row, right.col) or nil
-        end
+    if chunk.split then
+      local units = chunk.split.units
+      s = numbered.in_range(raw, #units) and numbered.place_span(sent, units[raw.from].from, units[raw.to].to, raw)
+      seams = {}
+      for n = s and raw.from or 1, s and raw.to - 1 or 0 do
+        vim.list_extend(seams, { units[n].to, units[n + 1].from })
       end
     else
-      local a, b = text.locate(cur, raw)
+      local a, b = text.locate(sent, raw)
       s = a and vim.tbl_extend("force", raw, { start = a, finish = b })
     end
+    local a, b = s and at + s.start, s and at + s.finish
     -- A fix split into phrases is dropped whole when any of it was already suggested, as before.
-    if s and not taken(at(s)) then
-      -- Where it was not found as it is now, no count is known, and the text the fix adds is not
-      -- added again where it already is.
-      local was = self:sent_span(chunk, raw)
-      local sent = was and was.before == s.before and was.start or nil
-      for _, piece in ipairs(seams and numbered.pieces(cur, s, seams) or { s }) do
-        local item = at(piece)
-        local from = sent and sent + piece.start - s.start or 0
-        local around = sent and self.sent or ""
-        item.beside = session.beside(piece.before, piece.after, around, from, around, from + #piece.before)
-        self.arrived[#self.arrived + 1] = vim.api.nvim_buf_set_extmark(self.bufnr, M.ns, item.row, item.col, {
-          end_row = item.end_row,
-          end_col = item.end_col,
-          right_gravity = false,
-          end_right_gravity = true,
-        })
+    local from = a and not taken(a, b) and self:moved(a, b, s.before)
+    if from then
+      self.arrived[#self.arrived + 1] = { a, b }
+      for _, piece in ipairs(seams and numbered.pieces(sent, s, seams) or { s }) do
+        local p, q = from + piece.start - s.start, from + piece.finish - s.start
+        local r1, c1 = pos_of(self.bufnr, p)
+        local r2, c2 = pos_of(self.bufnr, q)
+        local item = vim.tbl_extend("force", piece, { row = r1, col = c1, end_row = r2, end_col = c2 })
+        local was = at + piece.start
+        item.beside = session.beside(piece.before, piece.after, self.sent, was, self.sent, was + #piece.before)
         items[#items + 1] = item
       end
     else
@@ -187,6 +205,11 @@ function Arrivals:place(i, raws)
 end
 
 function Arrivals:clear()
+  local checks = watching[self.bufnr]
+  if checks then
+    checks[self] = nil
+  end
+  self.edits = {}
   if vim.api.nvim_buf_is_valid(self.bufnr) then
     vim.api.nvim_buf_clear_namespace(self.bufnr, M.ns, 0, -1)
   end

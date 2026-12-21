@@ -1176,7 +1176,7 @@ describe("proofreading flow", function()
         local b = open_buffer({ "teh cat adn dog" })
         vim.cmd("AiPolish")
         send('{"suggestions":[' .. suggestion("teh", "the", "", " cat"))
-        assert.same({ 1, 2 }, kept(b), over)
+        assert.same({ 1, 1 }, kept(b), over)
         if over == "ends" then
           send("]}", "STOP")
           stream.cb({ status = 200, body = "" })
