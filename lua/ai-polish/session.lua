@@ -119,10 +119,12 @@ end
 ---@return boolean placed false when its position is no longer in the buffer
 function Session:place(it)
   local hidden = self:hidden(it)
+  -- Counted in the text sent when it came from a check (arrivals), else in the buffer now.
+  local beside = it.beside or self:beside(it, it.row, it.col, it.end_row, it.end_col)
   local ok, id =
     pcall(vim.api.nvim_buf_set_extmark, self.bufnr, M.ns, it.row, it.col, mark_opts(it, false, nil, hidden))
   if ok then
-    self:insert(hidden and self.held or self.items, vim.tbl_extend("force", it, { mark = id }))
+    self:insert(hidden and self.held or self.items, vim.tbl_extend("force", it, { mark = id, beside = beside }))
   end
   return ok
 end
@@ -241,24 +243,93 @@ function Session:remove(i)
   self:render()
 end
 
----Whether `after` only adds text at an edge of `before` that is already there, just outside the
----span: text typed at an edge stays outside it, so the user may have typed the addition by hand.
----An added line break is left alone: one is always there at the end or start of a line.
-local function typed_already(bufnr, row, col, end_row, end_col, before, after)
+---The text `after` only adds at an edge of `before`, and whether at the right one. An added line
+---break is left out: one is always there at the end or start of a line.
+local function edge(before, after)
   local n = #before
-  local added, r, from, to
+  local added, right
   if #after > n and after:sub(1, n) == before then
-    added = after:sub(n + 1)
-    r, from, to = end_row, end_col, end_col + #added
+    added, right = after:sub(n + 1), true
   elseif #after > n and after:sub(-n) == before then
-    added = after:sub(1, #after - n)
-    r, from, to = row, col - #added, col
+    added, right = after:sub(1, #after - n), false
   end
-  if not added or added:find("\n", 1, true) or from < 0 then
-    return false
+  if added and not added:find("\n", 1, true) then
+    return added, right
   end
-  local ok, got = pcall(vim.api.nvim_buf_get_text, bufnr, r, from, r, to, {})
-  return ok and got[1] == added
+end
+
+---How many copies of `added` follow byte `at` of `s` (`right`), or end there.
+local function run(s, at, added, right)
+  local n, k = 0, #added
+  while true do
+    local from = right and at + n * k or at - (n + 1) * k
+    if from < 0 or s:sub(from + 1, from + k) ~= added then
+      return n
+    end
+    n = n + 1
+  end
+end
+
+---For each candidate that only adds text at an edge, how many copies of that text lie beside the
+---span: `left` is the text holding its start at byte `lcol`, `right` the one holding its end at
+---`rcol`. Text typed at an edge stays outside the span, so one more copy than this at accept
+---time was typed by hand; fewer than at first is not taken for typed, as the text was there.
+---@return table<string, integer> count by candidate
+function M.beside(before, after, left, lcol, right, rcol)
+  local out = {}
+  for _, a in ipairs(after) do
+    local added, r = edge(before, a)
+    if added then
+      out[a] = r and run(right, rcol, added, true) or run(left, lcol, added, false)
+    end
+  end
+  return out
+end
+
+---The counts of M.beside for an item where it is now, or nil when its text was deleted.
+function Session:beside(item, row, col, end_row, end_col)
+  if not row then
+    row, col, end_row, end_col = self:range(item)
+    if not row then
+      return nil
+    end
+  end
+  local left = vim.api.nvim_buf_get_lines(self.bufnr, row, row + 1, false)[1] or ""
+  local right = end_row == row and left
+    or (vim.api.nvim_buf_get_lines(self.bufnr, end_row, end_row + 1, false)[1] or "")
+  return M.beside(item.before, item.after, left, col, right, end_col)
+end
+
+---Make an edit of the plugin's own, and count what it puts beside (or takes from beside) the other
+---suggestions as there from the start: accepting 行く→にぎやかな所へ行く puts に after 会場, which
+---会場→会場に does not take for typed. `skip` is the one being applied or put back.
+function Session:edit(fn, skip)
+  local was = {}
+  for _, list in ipairs({ self.items, self.held }) do
+    for _, it in ipairs(list) do
+      if it ~= skip and it.beside and next(it.beside) then
+        was[it] = self:beside(it)
+      end
+    end
+  end
+  fn()
+  for it, counts in pairs(was) do
+    local now = self:beside(it)
+    if now then
+      local moved = {}
+      for a, c in pairs(it.beside) do
+        moved[a] = c + (now[a] or 0) - (counts[a] or 0)
+      end
+      it.beside = moved
+    end
+  end
+end
+
+---Whether `after` only adds text at an edge of the item that the user typed there.
+function Session:typed_already(item, after)
+  local added = edge(item.before, after)
+  local now = added and self:beside(item)
+  return now ~= nil and now[after] > ((item.beside or {})[after] or 0)
 end
 
 ---Replace the item's anchored text. Does not remove the item.
@@ -269,13 +340,15 @@ function Session:apply(item, replacement)
     return false, "the text of this suggestion was deleted"
   end
   local current = table.concat(vim.api.nvim_buf_get_text(self.bufnr, row, col, end_row, end_col, {}), "\n")
-  if current ~= item.before or typed_already(self.bufnr, row, col, end_row, end_col, item.before, replacement) then
+  if current ~= item.before or self:typed_already(item, replacement) then
     return false, "the text changed since proofreading"
   end
   if not vim.bo[self.bufnr].modifiable then
     return false, "buffer is not modifiable"
   end
-  vim.api.nvim_buf_set_text(self.bufnr, row, col, end_row, end_col, vim.split(replacement, "\n", { plain = true }))
+  self:edit(function()
+    vim.api.nvim_buf_set_text(self.bufnr, row, col, end_row, end_col, vim.split(replacement, "\n", { plain = true }))
+  end, item)
   return true
 end
 
@@ -366,7 +439,9 @@ function Session:undo()
   if self:tick() ~= self.changedtick then
     return false, "the buffer changed since the suggestion was accepted"
   end
-  self:undo_to(step.before)
+  self:edit(function()
+    self:undo_to(step.before)
+  end)
   self.changedtick = self:tick()
   local r = step.range
   local item = vim.tbl_extend("force", step.item, { row = r[1], col = r[2], end_row = r[3], end_col = r[4] })
@@ -397,7 +472,9 @@ function Session:redo()
   if self:tick() ~= self.changedtick then
     return false, "the buffer changed since the accept was undone"
   end
-  self:undo_to(step.after)
+  self:edit(function()
+    self:undo_to(step.after)
+  end, step.restored)
   self.changedtick = self:tick()
   table.remove(self.future)
   self.past[#self.past + 1] = step

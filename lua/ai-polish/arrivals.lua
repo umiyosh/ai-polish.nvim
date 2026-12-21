@@ -8,6 +8,7 @@
 --- is reviewed one unit at a time (numbered.pieces). Text that is not split
 --- (English, Chinese) is searched for by `before` and its context.
 local numbered = require("ai-polish.numbered")
+local session = require("ai-polish.session")
 local text = require("ai-polish.text")
 
 local M = {}
@@ -16,8 +17,10 @@ M.ns = vim.api.nvim_create_namespace("ai-polish-arrivals")
 
 ---@class AiPolishArrivals
 ---@field bufnr integer
----@field chunks { extent: integer, units?: integer[] }[]
+---@field chunks { extent: integer, units?: integer[], offset: integer, size: integer, split?: table }[]
 ---@field arrived integer[] extmarks of every suggestion placed so far
+---@field sent string the text sent, with the rest of its first and last lines
+---@field base integer where the text sent starts in `sent`
 local Arrivals = {}
 Arrivals.__index = Arrivals
 
@@ -36,14 +39,25 @@ end
 ---@param chunks { text: string, offset: integer, split?: { units: ai_polish.Unit[] } }[]
 ---@return AiPolishArrivals
 function M.start(bufnr, chunks, content, row0, col0)
-  local self = setmetatable({ bufnr = bufnr, chunks = {}, arrived = {} }, Arrivals)
   local function pos(off)
     return text.pos_at(content, off, row0, col0)
   end
+  -- What lay beside a fix when the text was sent tells what the user typed there since
+  -- (session.beside), even across the edge of the selection or of a chunk.
+  local row9, col9 = pos(#content)
+  local head = vim.api.nvim_buf_get_text(bufnr, row0, 0, row0, col0, {})[1]
+  local tail = (vim.api.nvim_buf_get_lines(bufnr, row9, row9 + 1, false)[1] or ""):sub(col9 + 1)
+  local self = setmetatable({
+    bufnr = bufnr,
+    chunks = {},
+    arrived = {},
+    sent = head .. content .. tail,
+    base = #head,
+  }, Arrivals)
   for i, c in ipairs(chunks) do
     local r1, c1 = pos(c.offset)
     local r2, c2 = pos(c.offset + #c.text)
-    local entry = { extent = anchor(bufnr, r1, c1, r2, c2) }
+    local entry = { extent = anchor(bufnr, r1, c1, r2, c2), offset = c.offset, size = #c.text, split = c.split }
     if c.split then
       entry.units = {}
       for n, u in ipairs(c.split.units) do
@@ -79,6 +93,19 @@ local function overlaps(x, y)
   return before(x.row, x.col, y.end_row, y.end_col) and before(y.row, y.col, x.end_row, x.end_col)
 end
 
+---Where `s` (found at s.start..s.finish of the chunk now) lies in `self.sent`, or nil when the
+---text was edited around it: counted from a point of the chunk as sent that was at `from` now,
+---or from one that was at `to`.
+---@param guesses { from: integer, sent: integer }[] points of the chunk now and as sent
+function Arrivals:sent_at(s, guesses)
+  for _, g in ipairs(guesses) do
+    local at = self.base + g.sent + s.start - g.from
+    if at >= self.base and self.sent:sub(at + 1, at + #s.before) == s.before then
+      return at
+    end
+  end
+end
+
 ---Turn suggestions of chunk `i` into review items at their current buffer positions.
 ---@param raws table[] validated suggestions; numbered ones carry `from`/`to`
 ---@return table[] items with row, col, end_row, end_col, integer dropped
@@ -110,7 +137,7 @@ function Arrivals:place(i, raws)
     return false
   end
   for _, raw in ipairs(raws) do
-    local s, seams
+    local s, seams, guesses
     if chunk.units then
       local first = numbered.in_range(raw, #chunk.units) and self:range(chunk.units[raw.from])
       local last = first and self:range(chunk.units[raw.to])
@@ -118,6 +145,11 @@ function Arrivals:place(i, raws)
       local hi = lo and offset(last.end_row, last.end_col)
       s = hi and numbered.place_span(cur, lo, hi, raw)
       if s then
+        local units = chunk.split.units
+        guesses = {
+          { from = lo, sent = chunk.offset + units[raw.from].from },
+          { from = hi, sent = chunk.offset + units[raw.to].to },
+        }
         seams = {}
         for n = raw.from, raw.to - 1 do
           local left, right = self:range(chunk.units[n]), self:range(chunk.units[n + 1])
@@ -128,11 +160,17 @@ function Arrivals:place(i, raws)
     else
       local a, b = text.locate(cur, raw)
       s = a and vim.tbl_extend("force", raw, { start = a, finish = b })
+      guesses = { { from = 0, sent = chunk.offset }, { from = #cur, sent = chunk.offset + chunk.size } }
     end
     -- A fix split into phrases is dropped whole when any of it was already suggested, as before.
     if s and not taken(at(s)) then
+      local sent = self:sent_at(s, guesses)
       for _, piece in ipairs(seams and numbered.pieces(cur, s, seams) or { s }) do
         local item = at(piece)
+        if sent then
+          local from = sent + piece.start - s.start
+          item.beside = session.beside(piece.before, piece.after, self.sent, from, self.sent, from + #piece.before)
+        end
         self.arrived[#self.arrived + 1] = vim.api.nvim_buf_set_extmark(self.bufnr, M.ns, item.row, item.col, {
           end_row = item.end_row,
           end_col = item.end_col,
