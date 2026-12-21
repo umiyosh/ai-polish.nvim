@@ -289,9 +289,10 @@ end
 ---
 ---Each piece offers candidate n's part of the phrase as its candidate n, so accepting the first of
 ---every piece gives Gemini's first candidate. That holds only when every candidate changes every
----piece; when one leaves a phrase as it is (精読に移行したいけど、 next to …けれど、), the fix stays
----whole. So does a swap, whose halves mean nothing alone. Other categories are left whole too: a
----grammar fix may need its parts together (雨なので、寒いから→雨で寒いので).
+---piece, each its own way; when one leaves a phrase as it is (精読に移行したいけど、 next to …けれど、),
+---or two give a phrase the same part (木曜日 in 1日 木曜日 and 8日 木曜日), the fix stays whole.
+---So does a swap, whose halves mean nothing alone. Other categories are left whole too: a grammar
+---fix may need its parts together (雨なので、寒いから→雨で寒いので).
 ---@param seams integer[]
 ---@return table[]
 function M.pieces(text, s, seams)
@@ -341,12 +342,14 @@ function M.pieces(text, s, seams)
     local kept_by = #vim.tbl_filter(function(a)
       return a == before
     end, parts)
-    if kept_by == 0 then
-      local after = {}
-      for _, a in ipairs(parts) do
-        after[#after + 1] = not vim.tbl_contains(after, a) and a or nil
-      end
-      out[#out + 1] = positioned(text, s, s.start + b[p0 + 1], s.start + b[p1 + 1], after)
+    -- Two candidates sharing a part would give the piece fewer candidates than the fix, and
+    -- candidate n of every piece would no longer be Gemini's candidate n.
+    local seen, shared = {}, false
+    for _, a in ipairs(parts) do
+      shared, seen[a] = shared or seen[a] ~= nil, true
+    end
+    if kept_by == 0 and not shared then
+      out[#out + 1] = positioned(text, s, s.start + b[p0 + 1], s.start + b[p1 + 1], parts)
       changes[#changes + 1] = vim.tbl_map(function(a)
         return { change(before, a) }
       end, parts)
