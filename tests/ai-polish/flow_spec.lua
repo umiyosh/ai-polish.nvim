@@ -951,7 +951,7 @@ describe("proofreading flow", function()
     -- text sent, found where Gemini's answer names it there (unit numbers, or the context).
     describe("after the user edited the text before the answer came", function()
       ---Check `text` (a charwise selection of `select` = { col, chars } if given), make each edit
-      ---{ col, typed } in turn, then answer with the suggestions `answer(req)` gives.
+      ---{ col, typed, replaced bytes or none } in turn, then answer with what `answer(req)` gives.
       local function answered(text, edits, answer, select)
         local b = open_buffer({ text })
         if select then
@@ -962,7 +962,7 @@ describe("proofreading flow", function()
           vim.cmd("AiPolish")
         end
         for _, e in ipairs(edits) do
-          vim.api.nvim_buf_set_text(b, 0, e[1], 0, e[1], { e[2] })
+          vim.api.nvim_buf_set_text(b, 0, e[1], 0, e[1] + (e[3] or 0), vim.split(e[2], "\n", { plain = true }))
         end
         local sugs = vim.tbl_map(vim.json.encode, answer(requests[#requests]))
         send('{"suggestions":[' .. table.concat(sugs, ",") .. "]}", "STOP")
@@ -1054,6 +1054,110 @@ describe("proofreading flow", function()
         end)
         popup._actions.accept_all()
         assert.same({ "I am very happy." }, lines(b))
+      end)
+
+      -- A fix goes only where Gemini read its text, followed through the edits since. The same
+      -- words elsewhere, or text Gemini could have meant in two places, get nothing.
+      describe("never moves a fix to the same text elsewhere", function()
+        local NO = "部品番号は"
+
+        ---Each of a and A leaves `want` after the edits and the answer.
+        local function each_accept(text, edits, answer, want)
+          for _, accept in ipairs({ "accept", "accept_all" }) do
+            local b = answered(text, edits, answer)
+            if popup.is_open() then
+              popup._actions[accept]()
+            end
+            assert.same(want, lines(b), accept)
+          end
+        end
+
+        it("leaves a number the user rewrote while the fix was on its way", function()
+          local edits = { { #(NO .. "A"), "2", 1 }, { #(NO .. "A200B10"), "0" } }
+          each_accept(NO .. "A100B10です。", edits, function(req)
+            return { nsug(req, "A100B10", "10", "100") }
+          end, { NO .. "A200B100です。" })
+        end)
+
+        it("does not follow its text to where the user typed it anew", function()
+          local edits = { { #(NO .. "A"), "2", 1 }, { #(NO .. "A200B"), "1", 1 }, { #(NO .. "A200B10"), "0" } }
+          each_accept(NO .. "A100B20です。", edits, function(req)
+            return { nsug(req, "A100B20", "10", "100") }
+          end, { NO .. "A200B100です。" })
+        end)
+
+        it("does not take a fix that could mean either of two places in its phrase", function()
+          each_accept(NO .. "A100B10です。", { { #(NO .. "A100B10"), "0" } }, function(req)
+            return { nsug(req, "A100B10", "10", "100") }
+          end, { NO .. "A100B100です。" })
+        end)
+
+        local SIN = "Check sin(cos(x) and log(x."
+        local function close_cos()
+          return { sug("x", "x)", "cos(", ") and ") }
+        end
+
+        it("leaves the text when the word it fixes was rewritten", function()
+          each_accept(
+            SIN,
+            { { #"Check sin(", "theta", #"cos(x" }, { #"Check sin(theta) and log(x", ")" } },
+            close_cos,
+            {
+              "Check sin(theta) and log(x).",
+            }
+          )
+        end)
+
+        it("follows text typed before it", function()
+          each_accept(SIN, { { 0, "Please c", 1 } }, close_cos, { "Please check sin(cos(x)) and log(x." })
+        end)
+
+        it("follows a line broken before it", function()
+          each_accept(SIN, { { #"Check ", "\n" } }, close_cos, { "Check ", "sin(cos(x)) and log(x." })
+        end)
+
+        it("does not take a fix whose context fits two places equally", function()
+          each_accept("Check f(x) and f(x.", { { #"Check f(x) and f(x", ")" } }, function()
+            return { sug("x", "x)", "f(", "") }
+          end, { "Check f(x) and f(x)." })
+        end)
+
+        it("does not move a fix to the same word after the user fixed the first by hand", function()
+          each_accept("I saw teh cat near teh dog.", { { #"I saw ", "the", 3 } }, function()
+            return { sug("teh", "the", "I saw ", " cat near") }
+          end, { "I saw the cat near teh dog." })
+        end)
+
+        it("follows text typed before it once, after an earlier check of the same buffer", function()
+          local b = open_buffer({ "訓練日程に確認した。" })
+          vim.cmd("AiPolish")
+          send('{"suggestions":[]}', "STOP")
+          stream.cb({ status = 200, body = "" })
+          popup.close()
+          vim.cmd("AiPolish")
+          vim.api.nvim_buf_set_text(b, 0, 0, 0, 0, { "さて、" })
+          local s = nsug(requests[#requests], "確認した", "確認した", "確認する")
+          send('{"suggestions":[' .. vim.json.encode(s) .. "]}", "STOP")
+          stream.cb({ status = 200, body = "" })
+          popup._actions.accept()
+          assert.same({ "さて、訓練日程に確認する。" }, lines(b))
+        end)
+
+        it("places nothing once the buffer was read again", function()
+          local file = vim.fn.tempname()
+          vim.fn.writefile({ "We are goin home." }, file)
+          popup.close()
+          vim.cmd("edit! " .. vim.fn.fnameescape(file))
+          local b = vim.api.nvim_get_current_buf()
+          vim.cmd("AiPolish")
+          vim.cmd("edit!")
+          send('{"suggestions":[' .. suggestion("goin", "going", "We are ", " home.") .. "]}", "STOP")
+          stream.cb({ status = 200, body = "" })
+          assert.is_nil(session.get(b))
+          assert.same({ "We are goin home." }, lines(b))
+          vim.cmd("bwipeout!")
+          vim.fn.delete(file)
+        end)
       end)
     end)
 
