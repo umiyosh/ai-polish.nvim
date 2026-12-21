@@ -4,7 +4,8 @@
 --- through the edits made since. One whose text was edited, or that could mean either of two
 --- places, is dropped: the same words elsewhere in the text now are never taken for it. One
 --- overlapping a suggestion that already arrived (even one handled since) is dropped too, and a
---- typo fix over units apart is reviewed one unit at a time (numbered.pieces).
+--- typo fix over units apart is reviewed one unit at a time (numbered.pieces); only those units
+--- count as arrived, so a fix of the units left unchanged between them can still come.
 local numbered = require("ai-polish.numbered")
 local session = require("ai-polish.session")
 local text = require("ai-polish.text")
@@ -21,7 +22,7 @@ M.ns = vim.api.nvim_create_namespace("ai-polish-arrivals")
 ---@field origin integer the buffer byte offset of `sent` when it was sent
 ---@field edits { at: integer, old: integer, new: integer }[] buffer edits since, in bytes
 ---@field lost boolean the buffer was read again or unloaded: nothing is placed any more
----@field arrived integer[][] the ranges in `sent` of every suggestion placed so far
+---@field arrived integer[][] the ranges in `sent` of every suggestion placed so far, one per part
 local Arrivals = {}
 Arrivals.__index = Arrivals
 
@@ -183,17 +184,21 @@ function Arrivals:place(i, raws)
       local a, b = text.locate(sent, raw)
       s = a and vim.tbl_extend("force", raw, { start = a, finish = b })
     end
-    local a, b = s and at + s.start, s and at + s.finish
-    -- A fix split into phrases is dropped whole when any of it was already suggested, as before.
-    local from = a and not taken(a, b) and self:moved(a, b, s.before)
-    if from then
-      self.arrived[#self.arrived + 1] = { a, b }
-      for _, piece in ipairs(seams and numbered.pieces(sent, s, seams) or { s }) do
-        local p, q = from + piece.start - s.start, from + piece.finish - s.start
-        local r1, c1 = pos_of(self.bufnr, p)
-        local r2, c2 = pos_of(self.bufnr, q)
-        local item = vim.tbl_extend("force", piece, { row = r1, col = c1, end_row = r2, end_col = c2 })
+    -- Only the text a fix changes is taken: the unchanged phrases between the parts of a split
+    -- fix stay free for another fix. A fix is still dropped whole when any part of it overlaps a
+    -- suggestion already placed, or was edited since.
+    local pieces = s and (seams and numbered.pieces(sent, s, seams) or { s }) or {}
+    local froms = vim.tbl_map(function(piece)
+      local a, b = at + piece.start, at + piece.finish
+      return not taken(a, b) and self:moved(a, b, piece.before) or false
+    end, pieces)
+    if s and not vim.list_contains(froms, false) then
+      for k, piece in ipairs(pieces) do
         local was = at + piece.start
+        self.arrived[#self.arrived + 1] = { was, at + piece.finish }
+        local r1, c1 = pos_of(self.bufnr, froms[k])
+        local r2, c2 = pos_of(self.bufnr, froms[k] + #piece.before)
+        local item = vim.tbl_extend("force", piece, { row = r1, col = c1, end_row = r2, end_col = c2 })
         item.beside = session.beside(piece.before, piece.after, self.sent, was, self.sent, was + #piece.before)
         items[#items + 1] = item
       end
