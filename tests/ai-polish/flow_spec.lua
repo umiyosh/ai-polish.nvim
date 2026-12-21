@@ -657,6 +657,32 @@ describe("proofreading flow", function()
     assert.equals("最後は誤字。", lines(b)[5])
   end)
 
+  it("counts what lay beside a fix across the edge of a chunk", function()
+    polish.setup({ api_key = "k", chunk = { max_chars = 500 }, guard = { confirm_chars = 100 } })
+    polish._confirm = function()
+      return true
+    end
+    local head = string.rep("あ", 498) .. "、"
+    for _, typed in ipairs({ false, true }) do
+      local b = open_buffer({ head .. "初級を配った。" })
+      reply = function(req)
+        local text = vim.json.decode(req.body).contents[1].parts[1].text
+        if not text:find("初級", 1, true) then
+          return gemini_reply({})
+        end
+        assert.falsy(text:find("、", 1, true))
+        if typed then
+          vim.api.nvim_buf_set_text(b, 0, #head, 0, #head, { "、" })
+        end
+        return gemini_reply({ nsug(req, "初級を", "初級", "、初級") })
+      end
+      vim.cmd("AiPolish")
+      wait_idle()
+      popup._actions.accept_all()
+      assert.same({ head .. "、初級を配った。" }, lines(b), typed)
+    end
+  end)
+
   it("refuses text beyond guard.max_chars", function()
     polish.setup({ api_key = "k", guard = { max_chars = 10 } })
     open_buffer({ string.rep("x", 50) })
@@ -919,6 +945,110 @@ describe("proofreading flow", function()
         popup._actions.accept_all()
         assert.same({ "資料（精読の練習（初級））を配った。" }, lines(b), typed_at)
       end
+    end)
+
+    -- What the user typed while Gemini was writing is told from what was beside the fix in the
+    -- text sent, found where Gemini's answer names it there (unit numbers, or the context).
+    describe("after the user edited the text before the answer came", function()
+      ---Check `text` (a charwise selection of `select` = { col, chars } if given), make each edit
+      ---{ col, typed } in turn, then answer with the suggestions `answer(req)` gives.
+      local function answered(text, edits, answer, select)
+        local b = open_buffer({ text })
+        if select then
+          vim.api.nvim_win_set_cursor(0, { 1, select[1] })
+          vim.cmd(("normal! v%dl\27"):format(select[2] - 1))
+          vim.cmd("'<,'>AiPolish")
+        else
+          vim.cmd("AiPolish")
+        end
+        for _, e in ipairs(edits) do
+          vim.api.nvim_buf_set_text(b, 0, e[1], 0, e[1], { e[2] })
+        end
+        local sugs = vim.tbl_map(vim.json.encode, answer(requests[#requests]))
+        send('{"suggestions":[' .. table.concat(sugs, ",") .. "]}", "STOP")
+        stream.cb({ status = 200, body = "" })
+        return b
+      end
+
+      local LESSON = "資料（練習（初級）を配った。"
+      -- A short selection goes without unit numbers, so its fix comes with context instead.
+      local function close(req)
+        if vim.json.decode(req.body).contents[1].parts[1].text:find("〔", 1, true) then
+          return { nsug(req, "初級", "初級", "初級）") }
+        end
+        return { sug("初級", "初級）", "練習（", "") }
+      end
+
+      it("does not close a bracket twice that the user closed after typing inside it", function()
+        for _, accept in ipairs({ "accept", "accept_all" }) do
+          local b =
+            answered(LESSON, { { #"資料（練習（", "超" }, { #"資料（練習（超初級）", "）" } }, close)
+          popup._actions[accept]()
+          assert.same({ "資料（練習（超初級））を配った。" }, lines(b), accept)
+        end
+      end)
+
+      it("closes it when the user only typed inside it, and undoes and redoes that", function()
+        local b = answered(LESSON, { { #"資料（練習（", "超" } }, close)
+        local s = popup.context().session
+        assert.is_true(s:accept())
+        assert.same({ "資料（練習（超初級））を配った。" }, lines(b))
+        assert.is_true(s:undo())
+        assert.same({ "資料（練習（超初級）を配った。" }, lines(b))
+        assert.is_true(s:redo())
+        assert.same({ "資料（練習（超初級））を配った。" }, lines(b))
+      end)
+
+      it("closes it only once with the selection ending before the bracket", function()
+        for _, typed in ipairs({ {}, { { #"資料（練習（初級）", "）" } } }) do
+          local b = answered(LESSON, typed, close, { #"資料（", 5 })
+          popup._actions.accept_all()
+          assert.same({ "資料（練習（初級））を配った。" }, lines(b), #typed)
+        end
+      end)
+
+      local function going()
+        return { sug("goin", "going", "We are ", " home.") }
+      end
+
+      it("does not add a letter the user already typed after adding words before the word", function()
+        local b = answered("We are goin home.", { { #"We are ", "really " }, { #"We are really goin", "g" } }, going)
+        popup._actions.accept_all()
+        assert.same({ "We are really going home." }, lines(b))
+      end)
+
+      it("adds the letter when the user only added words before the word", function()
+        local b = answered("We are goin home.", { { #"We are ", "really " } }, going)
+        popup._actions.accept_all()
+        assert.same({ "We are really going home." }, lines(b))
+      end)
+
+      local function first_goin()
+        return { sug("goin", "going", "Start ", ", then going home.") }
+      end
+
+      it("tells the word Gemini meant from the same word fixed later in the line", function()
+        for _, accept in ipairs({ "accept", "accept_all" }) do
+          local typed = { { #"Start ", "originally " }, { #"Start originally goin", "g" } }
+          local b = answered("Start goin, then going home.", typed, first_goin)
+          popup._actions[accept]()
+          assert.same({ "Start originally going, then going home." }, lines(b), accept)
+        end
+      end)
+
+      it("fixes the word Gemini meant when the user only added words before it", function()
+        local b = answered("Start goin, then going home.", { { #"Start ", "originally " } }, first_goin)
+        popup._actions.accept_all()
+        assert.same({ "Start originally going, then going home." }, lines(b))
+      end)
+
+      it("does not add twice what the user typed before a word", function()
+        local b = answered("I am happy.", { { #"I am ", "very " } }, function()
+          return { sug("happy", "very happy", "I am ", ".") }
+        end)
+        popup._actions.accept_all()
+        assert.same({ "I am very happy." }, lines(b))
+      end)
     end)
 
     ---How many marks a check keeps in the buffer: of its range, and of where its fixes go.
