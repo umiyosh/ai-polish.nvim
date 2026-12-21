@@ -520,6 +520,52 @@ describe("proofreading flow", function()
       end)
     end)
 
+    -- A typo fix over the whole sentence that changes only its ends, and a fix of the phrase left
+    -- as it is between them, in one answer.
+    describe("next to a fix of the phrase between its parts", function()
+      local SENT = "正読の試料をみんなに配ったけど、"
+
+      local function answer(order, more)
+        local b = open_buffer({ SENT })
+        reply = function(req)
+          local ends = nsug(req, SENT, SENT, "精読の試料をみんなに配ったけれど、")
+          local middle = nsug(req, "試料", "試料", "資料")
+          local list = order == "ends first" and { ends, middle } or { middle, ends }
+          return gemini_reply(vim.list_extend(list, more and more(req) or {}))
+        end
+        vim.cmd("AiPolish")
+        wait_idle()
+        return b
+      end
+
+      for _, order in ipairs({ "ends first", "middle first" }) do
+        it("shows all three to accept at once, " .. order, function()
+          local b = answer(order)
+          assert.equals("AI Polish: 3", polish.status(b))
+          popup._actions.accept_all()
+          assert.same({ "精読の資料をみんなに配ったけれど、" }, lines(b))
+        end)
+
+        it("lets the two misconversions be accepted alone, " .. order, function()
+          local b = answer(order)
+          popup._actions.accept()
+          popup._actions.accept()
+          popup._actions.reject()
+          assert.same({ "精読の資料をみんなに配ったけど、" }, lines(b))
+          assert.is_false(popup.is_open())
+        end)
+      end
+
+      it("still drops a fix that overlaps one of its parts", function()
+        local b = answer("ends first", function(req)
+          return { nsug(req, "正読の試料", "正読の試料", "精読の資料") }
+        end)
+        assert.equals("AI Polish: 3", polish.status(b))
+        popup._actions.accept_all()
+        assert.same({ "精読の資料をみんなに配ったけれど、" }, lines(b))
+      end)
+    end)
+
     describe("that swaps two words", function()
       it("accepts the swap whole", function()
         local b = typo_with(
@@ -945,6 +991,73 @@ describe("proofreading flow", function()
         popup._actions.accept_all()
         assert.same({ "資料（精読の練習（初級））を配った。" }, lines(b), typed_at)
       end
+    end)
+
+    describe("a typo fix of a sentence's ends and a fix of the phrase between them, one by one", function()
+      local SENT = "正読の試料をみんなに配ったけど、"
+
+      local function fixes()
+        local req = requests[#requests]
+        return vim.json.encode(nsug(req, SENT, SENT, "精読の試料をみんなに配ったけれど、")),
+          vim.json.encode(nsug(req, "試料", "試料", "資料"))
+      end
+
+      for _, middle_first in ipairs({ false, true }) do
+        it(("shows all three, the middle %s"):format(middle_first and "first" or "last"), function()
+          local b = open_buffer({ SENT })
+          vim.cmd("AiPolish")
+          local ends, middle = fixes()
+          local first, second = ends, middle
+          if middle_first then
+            first, second = middle, ends
+          end
+          send('{"suggestions":[' .. first)
+          send(", " .. second .. "]}", "STOP")
+          stream.cb({ status = 200, body = "" })
+          assert.equals("AI Polish: 3", polish.status(b))
+          popup._actions.accept_all()
+          assert.same({ "精読の資料をみんなに配ったけれど、" }, lines(b))
+        end)
+      end
+
+      it("places the ends after the middle was accepted", function()
+        local b = open_buffer({ SENT })
+        vim.cmd("AiPolish")
+        local ends, middle = fixes()
+        send('{"suggestions":[' .. middle)
+        popup._actions.accept()
+        assert.same({ "正読の資料をみんなに配ったけど、" }, lines(b))
+        send(", " .. ends .. "]}", "STOP")
+        stream.cb({ status = 200, body = "" })
+        popup._actions.accept()
+        popup._actions.reject()
+        assert.same({ "精読の資料をみんなに配ったけど、" }, lines(b))
+      end)
+
+      it("places the middle after one end was accepted", function()
+        local b = open_buffer({ SENT })
+        vim.cmd("AiPolish")
+        local ends, middle = fixes()
+        send('{"suggestions":[' .. ends)
+        popup._actions.accept()
+        assert.same({ "精読の試料をみんなに配ったけど、" }, lines(b))
+        send(", " .. middle .. "]}", "STOP")
+        stream.cb({ status = 200, body = "" })
+        popup._actions.accept_all()
+        assert.same({ "精読の資料をみんなに配ったけれど、" }, lines(b))
+      end)
+
+      it("does not show again a part rejected before the same fix came again", function()
+        local b = open_buffer({ SENT })
+        vim.cmd("AiPolish")
+        local ends = fixes()
+        send('{"suggestions":[' .. ends)
+        popup._actions.reject()
+        send(", " .. ends .. "]}", "STOP")
+        stream.cb({ status = 200, body = "" })
+        popup._actions.accept_all()
+        assert.same({ "正読の試料をみんなに配ったけれど、" }, lines(b))
+      end)
     end)
 
     -- What the user typed while Gemini was writing is told from what was beside the fix in the

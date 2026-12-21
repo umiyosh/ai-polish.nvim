@@ -364,6 +364,27 @@ describe("numbered", function()
     assert.equals(1, dropped)
   end)
 
+  it("keeps a fix of the phrase between the parts of a typo fix, in either order", function()
+    local text = "正読の試料をみんなに配ったけど、"
+    local units = split(text, { "正読の", "試料を", "みんなに", "配ったけど、" })
+    local ends = fix(1, 4, text, { "精読の試料をみんなに配ったけれど、" })
+    local middle = fix(2, 2, "試料", { "資料" })
+    for _, raws in ipairs({ { ends, middle }, { middle, ends } }) do
+      local placed = require("ai-polish.text").resolve(text, (numbered.place_all(text, units, raws)))
+      assert.equals(3, #placed)
+      local b = vim.api.nvim_create_buf(false, true)
+      vim.api.nvim_buf_set_lines(b, 0, -1, false, { text })
+      local items = vim.tbl_map(function(s)
+        return vim.tbl_extend("force", s, { row = 0, col = s.start, end_row = 0, end_col = s.finish })
+      end, placed)
+      local s = require("ai-polish.session").create(b, items)
+      s:accept()
+      s:accept()
+      s:reject()
+      assert.same({ "精読の資料をみんなに配ったけど、" }, vim.api.nvim_buf_get_lines(b, 0, -1, false))
+    end
+  end)
+
   it("places every fix and counts the ones it drops", function()
     local text = "訓練日程に確認した。"
     local units = split(text, { "訓練", "確認" })
