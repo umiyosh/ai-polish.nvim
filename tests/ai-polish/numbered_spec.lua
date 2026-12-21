@@ -201,6 +201,19 @@ describe("numbered", function()
       assert.same({ typo, REWORDED }, shown(placed(after)))
     end)
 
+    it("splits where a change starts or ends with a phrase", function()
+      local reworded =
+        { "移行したいけど、", "移行したいけど、", { "転向したいけど、" }, "typo" }
+      local typo = { "正読に", "正読に", { "精読に" }, "typo" }
+      assert.same({ typo, reworded }, shown(placed({ "精読に転向したいけど、" })))
+      typo = { "正読に", "正読に", { "精読へ" }, "typo" }
+      assert.same({ typo, REWORDED }, shown(placed({ "精読へ移行したいけれど、" })))
+    end)
+
+    it("stays one fix when it inserts where the phrases meet", function()
+      assert.equals(1, #placed({ "精読に、移行したいけど、" }))
+    end)
+
     it("stays one fix when it changes one phrase", function()
       local whole = { MIXED, MIXED, { "精読に移行したいけど、" }, "typo" }
       assert.same({ whole }, shown(placed({ "精読に移行したいけど、" })))
