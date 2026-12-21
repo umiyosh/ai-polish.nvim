@@ -104,26 +104,37 @@ end
 ---sides that meets in the text shows the characters between were added; with nothing on one side,
 ---the rest being in the text does not tell an added character from a replaced one. 「確認した」
 ---for a text edited to 「承認した」 would otherwise become a fix of 「した」.
+---
+---Text found twice in the span, apart, could mean either, so the fix is dropped: 10 in A100B10.
+---Overlapping finds are one run of the same marks, taken in whole (take_following_mark).
+---Taking characters out in different ways can leave text found at different places too; found
+---at one place, the fewest taken out say what Gemini copied.
 local function locate(span, before, after)
   local at = span:find(before, 1, true)
   if at then
+    if span:find(before, at + #before, true) then
+      return nil
+    end
     return at, before, after
   end
   if #after == 0 then
     return nil
   end
-  local b = bounds(before)
+  local b, found = bounds(before), nil
   for len = 1, ADDED_CHARS do
     for k = 2, #b - 1 - len do
       local i, j = b[k], b[k + len]
       local kept = before:sub(1, i) .. before:sub(j + 1)
       at = span:find(kept, 1, true)
-      if at then
-        return at, kept, without_added(after, before:sub(1, i), before:sub(i + 1, j))
+      if at and (span:find(kept, at + #kept, true) or (found and found[1] ~= at)) then
+        return nil
       end
+      found = found or at and { at, kept, without_added(after, before:sub(1, i), before:sub(i + 1, j)) }
     end
   end
-  return nil
+  if found then
+    return unpack(found)
+  end
 end
 
 ---Whether `raw` names units that exist among `count`.
