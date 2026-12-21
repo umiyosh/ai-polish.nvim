@@ -249,15 +249,49 @@ local function cut(match, n, m, p)
   return nil
 end
 
+---What `a` takes out of `before` and puts in, without the characters they share at either end.
+---@return string removed, string added
+local function change(before, a)
+  local x, y = chars(before), chars(a)
+  local i, j = 1, 0
+  while i <= #x and i <= #y and x[i] == y[i] do
+    i = i + 1
+  end
+  while j <= #x - i and j <= #y - i and x[#x - j] == y[#y - j] do
+    j = j + 1
+  end
+  return table.concat(x, "", i, #x - j), table.concat(y, "", i, #y - j)
+end
+
+---Whether a candidate puts in one phrase what it takes out of another (西…東→東…西): the phrases
+---trade text, and either change alone breaks the sentence.
+---@param changes { [1]: string, [2]: string }[][] per phrase, per candidate: removed and added
+local function swapped(changes)
+  for c = 1, #changes[1] do
+    for i, phrase in ipairs(changes) do
+      for k, other in ipairs(changes) do
+        if i ~= k and phrase[c][2] ~= "" and phrase[c][2] == other[c][1] then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
 ---A placed fix split where phrases meet, or `{ s }` as it is.
 ---
 ---A typo lies in one word, yet Gemini sometimes folds a rewording of the next phrase into a typo
 ---fix (正読に移行したいけど、→精読に移行したいけれど、, #46), and accepting it puts both in. Such
 ---a fix is split at every seam between phrases (`seams`, byte offsets in `text`) that no change of
----any candidate runs over, and each phrase it changes becomes a fix of its own with the candidates
----that change it. A change over a seam, or text inserted right on one, has no side to go to, so
----those phrases stay together. Other categories are left whole: a grammar fix may need its parts
----together (雨なので、寒いから→雨で寒いので).
+---any candidate runs over, and each phrase it changes becomes a fix of its own. A change over a
+---seam, or text inserted right on one, has no side to go to, so those phrases stay together.
+---
+---Each piece offers candidate n's part of the phrase as its candidate n, so accepting the first of
+---every piece gives Gemini's first candidate. That holds only when every candidate changes every
+---piece; when one leaves a phrase as it is (精読に移行したいけど、 next to …けれど、), the fix stays
+---whole. So does a swap, whose halves mean nothing alone. Other categories are left whole too: a
+---grammar fix may need its parts together (雨なので、寒いから→雨で寒いので).
 ---@param seams integer[]
 ---@return table[]
 function M.pieces(text, s, seams)
@@ -297,23 +331,30 @@ function M.pieces(text, s, seams)
   table.sort(edges)
   table.insert(edges, 1, 0)
   edges[#edges + 1] = #from
-  local out = {}
+  local out, changes = {}, {}
   for k = 1, #edges - 1 do
     local p0, p1 = edges[k], edges[k + 1]
     local before = table.concat(from, "", p0 + 1, p1)
-    local after, seen = {}, {}
-    for _, alt in ipairs(alts) do
-      local a = table.concat(alt.chars, "", alt.at[p0] + 1, alt.at[p1])
-      if a ~= before and not seen[a] then
-        seen[a] = true
-        after[#after + 1] = a
+    local parts = vim.tbl_map(function(alt)
+      return table.concat(alt.chars, "", alt.at[p0] + 1, alt.at[p1])
+    end, alts)
+    local kept_by = #vim.tbl_filter(function(a)
+      return a == before
+    end, parts)
+    if kept_by == 0 then
+      local after = {}
+      for _, a in ipairs(parts) do
+        after[#after + 1] = not vim.tbl_contains(after, a) and a or nil
       end
-    end
-    if #after > 0 then
       out[#out + 1] = positioned(text, s, s.start + b[p0 + 1], s.start + b[p1 + 1], after)
+      changes[#changes + 1] = vim.tbl_map(function(a)
+        return { change(before, a) }
+      end, parts)
+    elseif kept_by < #parts then
+      return { s }
     end
   end
-  return #out > 1 and out or { s }
+  return (#out > 1 and not swapped(changes)) and out or { s }
 end
 
 ---Byte offsets where units `from`..`to` of `split` meet.
