@@ -4,7 +4,8 @@
 --- arrived (even one handled since) is dropped.
 ---
 --- Each unit of a numbered chunk is anchored with an extmark when the text is sent, so a fix
---- named by unit numbers is looked for where those units are now. Text that is not split
+--- named by unit numbers is looked for where those units are now, and a typo fix over units apart
+--- is reviewed one unit at a time (numbered.pieces). Text that is not split
 --- (English, Chinese) is searched for by `before` and its context.
 local numbered = require("ai-polish.numbered")
 local text = require("ai-polish.text")
@@ -94,39 +95,52 @@ function Arrivals:place(i, raws)
   local function offset(row, col)
     return text.offset_at(cur, row, col, scope.row, scope.col)
   end
+  local function at(s)
+    local row, col = text.pos_at(cur, s.start, scope.row, scope.col)
+    local end_row, end_col = text.pos_at(cur, s.finish, scope.row, scope.col)
+    return vim.tbl_extend("force", s, { row = row, col = col, end_row = end_row, end_col = end_col })
+  end
+  local function taken(item)
+    for _, id in ipairs(self.arrived) do
+      local r = self:range(id)
+      if r and overlaps(r, item) then
+        return true
+      end
+    end
+    return false
+  end
   for _, raw in ipairs(raws) do
-    local s
+    local s, seams
     if chunk.units then
       local first = numbered.in_range(raw, #chunk.units) and self:range(chunk.units[raw.from])
       local last = first and self:range(chunk.units[raw.to])
       local lo = last and offset(first.row, first.col)
       local hi = lo and offset(last.end_row, last.end_col)
       s = hi and numbered.place_span(cur, lo, hi, raw)
+      if s then
+        seams = {}
+        for n = raw.from, raw.to - 1 do
+          local left, right = self:range(chunk.units[n]), self:range(chunk.units[n + 1])
+          seams[#seams + 1] = left and offset(left.end_row, left.end_col) or nil
+          seams[#seams + 1] = right and offset(right.row, right.col) or nil
+        end
+      end
     else
       local a, b = text.locate(cur, raw)
       s = a and vim.tbl_extend("force", raw, { start = a, finish = b })
     end
-    local item
-    if s then
-      local row, col = text.pos_at(cur, s.start, scope.row, scope.col)
-      local end_row, end_col = text.pos_at(cur, s.finish, scope.row, scope.col)
-      item = vim.tbl_extend("force", s, { row = row, col = col, end_row = end_row, end_col = end_col })
-      for _, id in ipairs(self.arrived) do
-        local r = self:range(id)
-        if r and overlaps(r, item) then
-          item = nil
-          break
-        end
+    -- A fix split into phrases is dropped whole when any of it was already suggested, as before.
+    if s and not taken(at(s)) then
+      for _, piece in ipairs(seams and numbered.pieces(cur, s, seams) or { s }) do
+        local item = at(piece)
+        self.arrived[#self.arrived + 1] = vim.api.nvim_buf_set_extmark(self.bufnr, M.ns, item.row, item.col, {
+          end_row = item.end_row,
+          end_col = item.end_col,
+          right_gravity = false,
+          end_right_gravity = true,
+        })
+        items[#items + 1] = item
       end
-    end
-    if item then
-      self.arrived[#self.arrived + 1] = vim.api.nvim_buf_set_extmark(self.bufnr, M.ns, item.row, item.col, {
-        end_row = item.end_row,
-        end_col = item.end_col,
-        right_gravity = false,
-        end_right_gravity = true,
-      })
-      items[#items + 1] = item
     else
       dropped = dropped + 1
     end

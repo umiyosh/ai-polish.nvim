@@ -146,6 +146,20 @@ function M.place(text, split, raw)
   return M.place_span(text, units[raw.from].from, units[raw.to].to, raw)
 end
 
+---`raw` as the fix of bytes `start`..`finish` of `text` with `after`.
+local function positioned(text, raw, start, finish, after)
+  local s = vim.tbl_extend("force", raw, {
+    before = text:sub(start + 1, finish),
+    after = after,
+    start = start,
+    finish = finish,
+    context_before = tail(text:sub(1, start), CONTEXT_CHARS),
+    context_after = vim.fn.strcharpart(text:sub(finish + 1), 0, CONTEXT_CHARS),
+  })
+  s.from, s.to = nil, nil
+  return s
+end
+
 ---Place `raw` inside bytes `lo`..`hi` of `text`, where its units lie now. A streamed suggestion
 ---uses the current extent of its units, which have moved with edits made while it was coming.
 function M.place_span(text, lo, hi, raw)
@@ -168,16 +182,148 @@ function M.place_span(text, lo, hi, raw)
   if #after == 0 then
     return nil
   end
-  local s = vim.tbl_extend("force", raw, {
-    before = before,
-    after = after,
-    start = start,
-    finish = finish,
-    context_before = tail(text:sub(1, start), CONTEXT_CHARS),
-    context_after = vim.fn.strcharpart(text:sub(finish + 1), 0, CONTEXT_CHARS),
-  })
-  s.from, s.to = nil, nil
-  return s
+  return positioned(text, raw, start, finish, after)
+end
+
+local function chars(s)
+  local out = {}
+  for c in s:gmatch("[%z\1-\127\194-\253][\128-\191]*") do
+    out[#out + 1] = c
+  end
+  return out
+end
+
+---For each character of `a`, the index of the character of `b` it is kept as, in a longest
+---common subsequence; nil for a character that changes.
+local function kept(a, b)
+  local n, m, len = #a, #b, {}
+  for i = n + 1, 1, -1 do
+    len[i] = {}
+    for j = m + 1, 1, -1 do
+      if i > n or j > m then
+        len[i][j] = 0
+      elseif a[i] == b[j] then
+        len[i][j] = len[i + 1][j + 1] + 1
+      else
+        len[i][j] = math.max(len[i + 1][j], len[i][j + 1])
+      end
+    end
+  end
+  local match, i, j = {}, 1, 1
+  while i <= n and j <= m do
+    if a[i] == b[j] then
+      match[i], i, j = j, i + 1, j + 1
+    elseif len[i + 1][j] >= len[i][j + 1] then
+      i = i + 1
+    else
+      j = j + 1
+    end
+  end
+  return match
+end
+
+---How many characters of a candidate go before a cut after character `p` of `before`, or nil when
+---a change runs over the cut or text is inserted right on it, so no side can be told for it.
+---@param match table<integer, integer> `kept` of `before` (`n` characters) and the candidate (`m`)
+local function cut(match, n, m, p)
+  local ia, ja, ib, jb = 0, 0, n + 1, m + 1
+  for i = p, 1, -1 do
+    if match[i] then
+      ia, ja = i, match[i]
+      break
+    end
+  end
+  for i = p + 1, n do
+    if match[i] then
+      ib, jb = i, match[i]
+      break
+    end
+  end
+  if p == ia and p == ib - 1 then
+    return jb == ja + 1 and ja or nil
+  elseif p == ia then
+    return ja
+  elseif p == ib - 1 then
+    return jb - 1
+  end
+  return nil
+end
+
+---A placed fix split where phrases meet, or `{ s }` as it is.
+---
+---A typo lies in one word, yet Gemini sometimes folds a rewording of the next phrase into a typo
+---fix (正読に移行したいけど、→精読に移行したいけれど、, #46), and accepting it puts both in. Such
+---a fix is split at every seam between phrases (`seams`, byte offsets in `text`) that no change of
+---any candidate runs over, and each phrase it changes becomes a fix of its own with the candidates
+---that change it. A change over a seam, or text inserted right on one, has no side to go to, so
+---those phrases stay together. Other categories are left whole: a grammar fix may need its parts
+---together (雨なので、寒いから→雨で寒いので).
+---@param seams integer[]
+---@return table[]
+function M.pieces(text, s, seams)
+  if s.category ~= "typo" then
+    return { s }
+  end
+  local b = bounds(s.before)
+  local inside, cuts = {}, {}
+  for p = 1, #b - 2 do
+    inside[s.start + b[p + 1]] = p
+  end
+  for _, at in ipairs(seams) do
+    if inside[at] then
+      cuts[inside[at]] = true
+    end
+  end
+  if next(cuts) == nil then
+    return { s }
+  end
+  local from = chars(s.before)
+  local alts = vim.tbl_map(function(a)
+    local to = chars(a)
+    local match, at = kept(from, to), { [0] = 0, [#from] = #to }
+    for p in pairs(cuts) do
+      at[p] = cut(match, #from, #to, p)
+    end
+    return { chars = to, at = at }
+  end, s.after)
+  for p in pairs(cuts) do
+    if not vim.iter(alts):all(function(alt)
+      return alt.at[p] ~= nil
+    end) then
+      cuts[p] = nil
+    end
+  end
+  local edges = vim.tbl_keys(cuts)
+  table.sort(edges)
+  table.insert(edges, 1, 0)
+  edges[#edges + 1] = #from
+  local out = {}
+  for k = 1, #edges - 1 do
+    local p0, p1 = edges[k], edges[k + 1]
+    local before = table.concat(from, "", p0 + 1, p1)
+    local after, seen = {}, {}
+    for _, alt in ipairs(alts) do
+      local a = table.concat(alt.chars, "", alt.at[p0] + 1, alt.at[p1])
+      if a ~= before and not seen[a] then
+        seen[a] = true
+        after[#after + 1] = a
+      end
+    end
+    if #after > 0 then
+      out[#out + 1] = positioned(text, s, s.start + b[p0 + 1], s.start + b[p1 + 1], after)
+    end
+  end
+  return #out > 1 and out or { s }
+end
+
+---Byte offsets where units `from`..`to` of `split` meet.
+local function seams(split, raw)
+  local out = {}
+  for n = raw.from, raw.to - 1 do
+    out[#out + 1] = split.units[n].to
+    out[#out + 1] = split.units[n + 1].from
+  end
+  return out
 end
 
 ---@return table[] placed, integer dropped
@@ -186,7 +332,7 @@ function M.place_all(text, split, raws)
   for _, raw in ipairs(raws) do
     local s = M.place(text, split, raw)
     if s then
-      placed[#placed + 1] = s
+      vim.list_extend(placed, M.pieces(text, s, seams(split, raw)))
     else
       dropped = dropped + 1
     end
